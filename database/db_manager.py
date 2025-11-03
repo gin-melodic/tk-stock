@@ -134,16 +134,31 @@ def save_filtered_stocks_to_db(df, trade_date):
         
         # 插入新的筛选结果
         for _, row in df.iterrows():
+            # 确保正确获取ts_code，可能在不同调用中列名不同
+            ts_code = row.get('ts_code') or row.get('代码')
+            code = row.get('代码') or (ts_code.split('.')[0] if ts_code and '.' in ts_code else None)
+            market_code = row.get('市场代码') or (ts_code.split('.')[1] if ts_code and '.' in ts_code else None)
+            chinese_name = row.get('股票中文名') or row.get('chinese_name')
+            industry = row.get('所属板块') or row.get('industry')
+            close = row.get('close') or row.get('收盘价')
+            pe = row.get('pe') or row.get('市盈率')
+            pb = row.get('pb') or row.get('市净率')
+            total_mv = row.get('total_mv') or row.get('总市值')
+            pct_chg_30d = row.get('pct_chg_30d') or row.get('30日跌幅')
+            avg_roe = row.get('avg_roe') or row.get('平均ROE')
+            positive_cash_flow = row.get('positive_cash_flow') or row.get('正现金流')
+            debt_ratio = row.get('debt_ratio') or row.get('负债比率')
+            
             cursor.execute('''
                 INSERT OR REPLACE INTO filtered_stocks 
                 (ts_code, trade_date, code, market_code, chinese_name, industry, close, pe, pb, total_mv, 
                  pct_chg_30d, avg_roe, positive_cash_flow, debt_ratio, expire_time)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
-                row['ts_code'], trade_date, row['代码'], row['市场代码'], row['股票中文名'], row['所属板块'],
-                row['close'], row['pe'], row['pb'], row['total_mv'], row['pct_chg_30d'], 
-                row['avg_roe'], int(row['positive_cash_flow']) if not pd.isna(row['positive_cash_flow']) else None,
-                row['debt_ratio'], expire_time.strftime('%Y-%m-%d %H:%M:%S')
+                ts_code, trade_date, code, market_code, chinese_name, industry,
+                close, pe, pb, total_mv, pct_chg_30d, 
+                avg_roe, int(positive_cash_flow) if not pd.isna(positive_cash_flow) else None,
+                debt_ratio, expire_time.strftime('%Y-%m-%d %H:%M:%S')
             ))
         
         conn.commit()

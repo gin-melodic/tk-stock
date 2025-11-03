@@ -105,15 +105,26 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
                 quality_filtered, roe_data, median_debt_ratio = stock_analyzer.filter_stocks_by_quality(
                     filtered, 
                     get_stock_basic_info_func=tushare_service.get_stock_basic_info,
-                    get_fina_indicator_func=tushare_service.get_fina_indicator)
+                    get_fina_indicator_func=tushare_service.get_fina_indicator,
+                    get_history_data_func=get_history_data_combined)
                 
                 if len(quality_filtered) > 0:
                     # 丰富股票信息
                     quality_filtered = stock_analyzer.enrich_stock_info(
                         quality_filtered,
-                        get_stock_basic_info_func=tushare_service.get_stock_basic_info)
+                        get_stock_basic_info_func=tushare_service.get_stock_basic_info,
+                        get_history_data_func=get_history_data_combined)
                     
-                    result_df = quality_filtered[['代码', '市场代码', '股票中文名', '所属板块', 'close', 'pe', 'pb', 'total_mv', 'pct_chg_30d', 'avg_roe', 'positive_cash_flow', 'debt_ratio']]
+                    # 定义基础列
+                    base_columns = ['代码', '市场代码', '股票中文名', '所属板块', 'close', 'pe', 'pb', 'total_mv', 'pct_chg_30d', 'avg_roe', 'positive_cash_flow', 'debt_ratio']
+                    
+                    # 添加近5日涨跌幅列（如果存在）
+                    recent_change_columns = [f'近{i}日涨跌幅' for i in range(1, 6) if f'近{i}日涨跌幅' in quality_filtered.columns]
+                    
+                    # 合并所有需要的列
+                    all_columns = base_columns + recent_change_columns
+                    
+                    result_df = quality_filtered[all_columns]
                     # 重命名列名为中文
                     result_df = result_df.rename(columns={
                         'close': '收盘价',

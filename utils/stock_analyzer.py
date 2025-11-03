@@ -21,6 +21,31 @@ def calculate_30d_change(ts_code, latest_trade_date, get_history_data_func):
         logger.debug(f"处理股票{ts_code}时出错: {e}")
         return None
 
+def calculate_recent_5d_changes(ts_code, get_history_data_func):
+    """
+    计算近5个交易日的涨跌幅
+    """
+    try:
+        # 获取最近7个交易日的数据（确保至少有5个交易日的数据）
+        hist_df = get_history_data_func(ts_code, datetime.now().strftime('%Y%m%d'), 7)
+        if hist_df is not None and len(hist_df) >= 5:
+            changes = []
+            # 计算连续5天的涨跌幅
+            for i in range(5):
+                if i < len(hist_df) - 1:
+                    today_close = hist_df.iloc[i]['close']
+                    yesterday_close = hist_df.iloc[i + 1]['close']
+                    change = (today_close - yesterday_close) / yesterday_close * 100
+                    changes.append(round(change, 2))
+                else:
+                    changes.append(None)
+            return changes
+        else:
+            return [None, None, None, None, None]
+    except Exception as e:
+        logger.debug(f"处理股票{ts_code}近5日涨跌幅时出错: {e}")
+        return [None, None, None, None, None]
+
 def get_annual_roe(ts_code, years=3, get_fina_indicator_func=None):
     """
     获取指定股票最近几年的年度ROE数据
@@ -155,7 +180,7 @@ def filter_stocks_by_basic_indicators(df):
     
     return filtered
 
-def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, get_fina_indicator_func=None):
+def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, get_fina_indicator_func=None, get_history_data_func=None):
     """
     根据质量指标筛选股票
     
@@ -163,6 +188,7 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
         filtered_stocks: 待筛选的股票DataFrame
         get_stock_basic_info_func: 用于获取股票基本信息的函数
         get_fina_indicator_func: 用于获取财务指标数据的函数
+        get_history_data_func: 用于获取历史股价数据的函数
     """
     # 获取股票名称用于ST股判断
     stock_names = {}
@@ -290,17 +316,76 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
     quality_filtered = debt_filtered[
         debt_filtered['is_st'] == False
     ]
+    logger.info(f"ST股筛选后剩余股票数量: {len(quality_filtered)}")
+    
+    # 添加近3个交易日连续下跌的筛选条件
+    if get_history_data_func:
+        three_days_down_filtered = []
+        down_check_count = 0
+        down_match_count = 0
+        
+        for idx, row in quality_filtered.iterrows():
+            ts_code = row['ts_code']
+            try:
+                # 获取最近5个交易日的数据（确保能取到至少3个交易日）
+                hist_df = get_history_data_func(ts_code, datetime.now().strftime('%Y%m%d'), 5)
+                down_check_count += 1
+                
+                # 默认保留股票，除非明确知道不符合条件
+                should_keep = True
+                
+                if len(hist_df) >= 3:
+                    # 检查最近3个交易日是否每天都下跌（开盘价高于收盘价）
+                    last_3_days = hist_df.head(3)
+                    is_down_3_days = True
+                    
+                    # 检查每日是否下跌：每日开盘价应该高于收盘价
+                    for i in range(len(last_3_days)):
+                        open_price = last_3_days.iloc[i]['open']
+                        close_price = last_3_days.iloc[i]['close']
+                        # 如果开盘价小于等于收盘价，则当天没有下跌
+                        if open_price <= close_price:
+                            is_down_3_days = False
+                            break
+                    
+                    if is_down_3_days:
+                        three_days_down_filtered.append(idx)
+                        down_match_count += 1
+                        should_keep = True
+                    else:
+                        should_keep = False
+                else:
+                    # 数据不足，无法判断，暂时保留
+                    three_days_down_filtered.append(idx)
+                    should_keep = True
+                    
+                if should_keep and idx not in three_days_down_filtered:
+                    three_days_down_filtered.append(idx)
+                    
+            except Exception as e:
+                logger.debug(f"检查{ts_code}近3日涨跌情况时出错: {e}")
+                # 出错时暂时保留该股票
+                three_days_down_filtered.append(idx)
+        
+        # 应用筛选结果
+        quality_filtered = quality_filtered.loc[three_days_down_filtered]
+        logger.info(f"检查近3日连续下跌的股票数量: {down_check_count}, 符合条件的数量: {down_match_count}")
+        logger.info(f"近3日连续下跌筛选后剩余股票数量: {len(quality_filtered)}")
+    else:
+        logger.info("未提供历史数据获取函数，跳过近3日连续下跌筛选")
+
     logger.info(f"质量/安全二次过滤完成，最终符合条件的股票数量: {len(quality_filtered)}")
     
     return quality_filtered, roe_data, median_debt_ratio
 
-def enrich_stock_info(stocks_df, get_stock_basic_info_func=None):
+def enrich_stock_info(stocks_df, get_stock_basic_info_func=None, get_history_data_func=None):
     """
-    丰富股票信息，添加中文名、所属板块等
+    丰富股票信息，添加中文名、所属板块和近期涨跌幅等
     
     Args:
         stocks_df: 股票DataFrame
         get_stock_basic_info_func: 用于获取股票基本信息的函数
+        get_history_data_func: 用于获取历史股价数据的函数
     """
     # 获取股票中文名和所属板块
     stock_info_dict = {}
@@ -326,5 +411,41 @@ def enrich_stock_info(stocks_df, get_stock_basic_info_func=None):
     # 将ts_code分割为代码和市场代码
     stocks_df['代码'] = stocks_df['ts_code'].str.split('.').str[0]
     stocks_df['市场代码'] = stocks_df['ts_code'].str.split('.').str[1]
+    
+    # 添加近5个交易日收盘价信息
+    if get_history_data_func:
+        recent_5d_prices_data = {}
+        recent_5d_dates = []
+        # 获取一个示例股票的历史数据以确定最近5个交易日的日期
+        sample_ts_code = stocks_df['ts_code'].iloc[0] if len(stocks_df) > 0 else None
+        if sample_ts_code:
+            try:
+                sample_hist_df = get_history_data_func(sample_ts_code, datetime.now().strftime('%Y%m%d'), 7)
+                if sample_hist_df is not None and len(sample_hist_df) >= 5:
+                    # 获取最近5个交易日的日期并格式化为月/日的形式
+                    recent_5d_dates = [date.strftime('%m/%d') for date in pd.to_datetime(sample_hist_df['trade_date']).head(5)]
+            except Exception as e:
+                logger.debug(f"获取示例股票{sample_ts_code}的历史数据时出错: {e}")
+        
+        # 获取每只股票最近5个交易日的收盘价
+        for ts_code in stocks_df['ts_code']:
+            try:
+                hist_df = get_history_data_func(ts_code, datetime.now().strftime('%Y%m%d'), 7)
+                if hist_df is not None and len(hist_df) >= 5:
+                    prices = hist_df['close'].head(5).tolist()  # 获取收盘价
+                    recent_5d_prices_data[ts_code] = prices
+                else:
+                    recent_5d_prices_data[ts_code] = [None, None, None, None, None]
+            except Exception as e:
+                logger.debug(f"处理股票{ts_code}近5日收盘价时出错: {e}")
+                recent_5d_prices_data[ts_code] = [None, None, None, None, None]
+        
+        # 为每一个交易日创建单独的列，列名为具体的日期
+        for i in range(5):
+            if recent_5d_dates and i < len(recent_5d_dates):
+                col_name = recent_5d_dates[i]
+            else:
+                col_name = f"近{i+1}日收盘价"
+            stocks_df[col_name] = stocks_df['ts_code'].map(lambda x: recent_5d_prices_data.get(x, [None]*5)[i])
     
     return stocks_df

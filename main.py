@@ -31,29 +31,50 @@ def listen_realtime_data(stocks_df):
             
             if not realtime_data.empty:
                 print("\n实时行情数据:")
-                # 确保数值列是数值类型
-                numeric_columns = ['price', 'open', 'pre_close', 'change', 'pct_chg', 'turnover_rate']
-                for col in numeric_columns:
+                # 定义需要的数值列
+                required_numeric_columns = ['price', 'open', 'pre_close', 'change', 'pct_chg', 'turnover_rate']
+                
+                # 确保存在的数值列转换为数值类型
+                for col in required_numeric_columns:
                     if col in realtime_data.columns:
                         realtime_data[col] = pd.to_numeric(realtime_data[col], errors='coerce')
                 
-                print(realtime_data[['ts_code', 'price', 'open', 'pre_close', 'change', 'pct_chg', 'turnover_rate']])
+                # 构建要打印的列列表（仅包含存在的列）
+                display_columns = ['ts_code']
+                data_display_columns = ['price', 'open', 'pre_close', 'change', 'pct_chg', 'turnover_rate']
+                for col in data_display_columns:
+                    if col in realtime_data.columns:
+                        display_columns.append(col)
                 
-                # 计算并显示一些关键指标
-                if 'change' in realtime_data.columns and 'pct_chg' in realtime_data.columns and 'turnover_rate' in realtime_data.columns:
-                    # 移除NaN值
+                print(realtime_data[display_columns])
+                
+                # 计算并显示一些关键指标（仅当所需列存在时）
+                valid_data = None
+                if all(col in realtime_data.columns for col in ['change', 'pct_chg', 'turnover_rate']):
                     valid_data = realtime_data.dropna(subset=['change', 'pct_chg', 'turnover_rate'])
-                    
-                    if not valid_data.empty:
+                elif 'change' in realtime_data.columns and 'pct_chg' in realtime_data.columns:
+                    valid_data = realtime_data.dropna(subset=['change', 'pct_chg'])
+                elif 'change' in realtime_data.columns:
+                    valid_data = realtime_data.dropna(subset=['change'])
+                
+                if valid_data is not None and not valid_data.empty:
+                    try:
                         max_change_idx = valid_data['change'].idxmax()
                         min_change_idx = valid_data['change'].idxmin()
                         
                         max_change_stock = valid_data.loc[max_change_idx]
                         min_change_stock = valid_data.loc[min_change_idx]
                         
-                        print(f"\n涨幅最大的股票: {max_change_stock['ts_code']}, 涨幅: {max_change_stock['pct_chg']:.2f}%")
-                        print(f"跌幅最大的股票: {min_change_stock['ts_code']}, 跌幅: {min_change_stock['pct_chg']:.2f}%")
-                        print(f"平均换手率: {valid_data['turnover_rate'].mean():.2f}%")
+                        ts_code_col = 'ts_code'
+                        pct_chg_col = 'pct_chg' if 'pct_chg' in valid_data.columns else 'change'
+                        
+                        print(f"\n涨幅最大的股票: {max_change_stock[ts_code_col]}, 涨幅: {max_change_stock[pct_chg_col]:.2f}%")
+                        print(f"跌幅最大的股票: {min_change_stock[ts_code_col]}, 跌幅: {min_change_stock[pct_chg_col]:.2f}%")
+                        
+                        if 'turnover_rate' in valid_data.columns:
+                            print(f"平均换手率: {valid_data['turnover_rate'].mean():.2f}%")
+                    except Exception as e:
+                        logger.warning(f"计算极值时出错: {e}")
             
             # 每隔30秒更新一次
             time.sleep(30)
