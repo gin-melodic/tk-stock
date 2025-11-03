@@ -1,0 +1,330 @@
+import pandas as pd
+from datetime import datetime, timedelta
+import logging
+
+logger = logging.getLogger(__name__)
+
+def calculate_30d_change(ts_code, latest_trade_date, get_history_data_func):
+    """
+    计算30日涨跌幅
+    """
+    try:
+        hist_df = get_history_data_func(ts_code, latest_trade_date, 31)
+        if len(hist_df) >= 30:
+            recent_price = hist_df.iloc[0]['close'] 
+            old_price = hist_df.iloc[29]['close']
+            pct_chg = (recent_price - old_price) / old_price * 100
+            return pct_chg
+        else:
+            return None
+    except Exception as e:
+        logger.debug(f"处理股票{ts_code}时出错: {e}")
+        return None
+
+def get_annual_roe(ts_code, years=3, get_fina_indicator_func=None):
+    """
+    获取指定股票最近几年的年度ROE数据
+    
+    Args:
+        ts_code: 股票代码
+        years: 需要获取的年数
+        get_fina_indicator_func: 用于获取财务指标数据的函数
+    """
+    try:
+        # 获取最近几年的财务指标数据
+        current_year = datetime.now().year
+        start_year = current_year - years
+        
+        # 获取财务指标数据
+        fina_df = get_fina_indicator_func(ts_code=ts_code, start_date=f'{start_year}0101') if get_fina_indicator_func else pd.DataFrame()
+        
+        # 筛选年度数据（报告期类型为年报）
+        fina_df['end_date'] = pd.to_datetime(fina_df['end_date'])
+        annual_data = fina_df[fina_df['end_date'].dt.month == 12]
+        
+        # 提取ROE数据
+        roe_data = annual_data['roe'].dropna()
+        
+        # 返回最近几年的平均ROE，即使数据不足也返回现有数据的平均值
+        if len(roe_data) > 0:
+            return roe_data.head(min(years, len(roe_data))).mean()
+        else:
+            return None
+    except Exception as e:
+        logger.debug(f"获取{ts_code}的ROE数据时出错: {e}")
+        return None
+
+def get_cash_flow(ts_code, years=3, get_fina_indicator_func=None):
+    """
+    检查指定股票最近几年的经营性现金流是否连续为正
+    
+    Args:
+        ts_code: 股票代码
+        years: 需要检查的年数
+        get_fina_indicator_func: 用于获取财务指标数据的函数
+    """
+    try:
+        # 获取最近几年的财务指标数据
+        current_year = datetime.now().year
+        start_year = current_year - years
+        
+        # 获取财务指标数据
+        fina_df = get_fina_indicator_func(ts_code=ts_code, start_date=f'{start_year}0101') if get_fina_indicator_func else pd.DataFrame()
+        
+        # 提取经营性现金流数据
+        ncf_data = fina_df['n_cashflow_act'].dropna()  # 经营活动产生的现金流量净额
+        
+        # 检查最近几年是否连续为正，即使数据不足也尝试处理
+        if len(ncf_data) > 0:
+            recent_data = ncf_data.head(min(years, len(ncf_data)))
+            return (recent_data > 0).all()  # 全为正则返回True
+        else:
+            return None  # 没有数据则返回None
+    except Exception as e:
+        logger.debug(f"获取{ts_code}的现金流数据时出错: {e}")
+        return None
+
+def get_debt_ratio(ts_code, get_fina_indicator_func=None):
+    """
+    获取指定股票的资产负债率
+    
+    Args:
+        ts_code: 股票代码
+        get_fina_indicator_func: 用于获取财务指标数据的函数
+    """
+    try:
+        # 获取最新的财务指标数据
+        fina_df = get_fina_indicator_func(ts_code=ts_code) if get_fina_indicator_func else pd.DataFrame()
+        
+        # 提取资产负债率数据
+        debt_ratio = fina_df['debt_to_assets'].dropna()
+        
+        if len(debt_ratio) > 0:
+            return debt_ratio.iloc[0]  # 返回最新数据
+        else:
+            return None
+    except Exception as e:
+        logger.debug(f"获取{ts_code}的资产负债率数据时出错: {e}")
+        return None
+
+def is_st_stock(name):
+    """
+    检查股票是否为ST/*ST股票
+    """
+    return name.startswith('ST') or name.startswith('*ST') or '退' in name
+
+def filter_stocks_by_basic_indicators(df):
+    """
+    根据基本指标筛选股票
+    """
+    # 基于市场数据分位数动态设定筛选条件
+    logger.info("开始智能筛选股票")
+    
+    # 计算各指标的分位数作为筛选阈值
+    mv_threshold = df['total_mv'].quantile(0.3)  # 市值较低的30%
+    pe_threshold = df['pe'].quantile(0.4)        # PE较低的40%
+    pb_threshold = df['pb'].quantile(0.4)        # PB较低的40%
+    pct_threshold = df['pct_chg_30d'].quantile(0.2)  # 跌幅较大的20%
+    
+    logger.info(f"动态筛选条件: 市值<{mv_threshold/10000:.2f}亿, PE<{pe_threshold:.2f}, PB<{pb_threshold:.2f}, 30日跌幅<{pct_threshold:.2f}%")
+    
+    # 应用动态筛选条件
+    filtered = df[(df['total_mv'] < mv_threshold) & 
+                  (df['pe'] < pe_threshold) & 
+                  (df['pb'] < pb_threshold) & 
+                  (df['pct_chg_30d'] < pct_threshold)].copy()
+    
+    logger.info(f"初步筛选完成，符合条件的股票数量: {len(filtered)}")
+    
+    # 如果筛选结果仍然太少，适度放宽条件
+    if len(filtered) < 20:
+        logger.info("筛选结果较少，适度放宽条件")
+        mv_threshold = df['total_mv'].quantile(0.5)   # 市值较低的50%
+        pe_threshold = df['pe'].quantile(0.6)         # PE较低的60%
+        pb_threshold = df['pb'].quantile(0.6)         # PB较低的60%
+        pct_threshold = df['pct_chg_30d'].quantile(0.3)  # 跌幅较大的30%
+        
+        logger.info(f"放宽后筛选条件: 市值<{mv_threshold/10000:.2f}亿, PE<{pe_threshold:.2f}, PB<{pb_threshold:.2f}, 30日跌幅<{pct_threshold:.2f}%")
+        
+        filtered = df[(df['total_mv'] < mv_threshold) & 
+                      (df['pe'] < pe_threshold) & 
+                      (df['pb'] < pb_threshold) & 
+                      (df['pct_chg_30d'] < pct_threshold)].copy()
+        
+        logger.info(f"放宽条件后，符合条件的股票数量: {len(filtered)}")
+    
+    return filtered
+
+def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, get_fina_indicator_func=None):
+    """
+    根据质量指标筛选股票
+    
+    Args:
+        filtered_stocks: 待筛选的股票DataFrame
+        get_stock_basic_info_func: 用于获取股票基本信息的函数
+        get_fina_indicator_func: 用于获取财务指标数据的函数
+    """
+    # 获取股票名称用于ST股判断
+    stock_names = {}
+    for ts_code in filtered_stocks['ts_code']:
+        try:
+            basic_info = get_stock_basic_info_func(ts_code=ts_code) if get_stock_basic_info_func else pd.DataFrame()
+            if not basic_info.empty:
+                stock_names[ts_code] = basic_info.iloc[0]['name']
+        except Exception as e:
+            logger.debug(f"获取{ts_code}基本信息时出错: {e}")
+    
+    # 收集额外的财务数据
+    roe_list = []
+    cash_flow_list = []
+    debt_ratio_list = []
+    st_filter_list = []
+    
+    index = 0
+    for idx, row in filtered_stocks.iterrows():
+        ts_code = row['ts_code']
+        index += 1
+        logger.info(f"正在处理 {ts_code} ({index}/{len(filtered_stocks)}) 的财务数据")
+        
+        # 获取ROE（近3年均值>10%）
+        avg_roe = get_annual_roe(ts_code, get_fina_indicator_func=get_fina_indicator_func)
+        roe_list.append(avg_roe)
+        
+        # 检查经营性现金流是否连续为正
+        positive_cash_flow = get_cash_flow(ts_code, get_fina_indicator_func=get_fina_indicator_func)
+        cash_flow_list.append(positive_cash_flow)
+        
+        # 获取资产负债率
+        debt_ratio = get_debt_ratio(ts_code, get_fina_indicator_func=get_fina_indicator_func)
+        debt_ratio_list.append(debt_ratio)
+        
+        # 检查是否为ST股
+        is_st = False
+        if ts_code in stock_names:
+            is_st = is_st_stock(stock_names[ts_code])
+        st_filter_list.append(is_st)
+    
+    # 添加到DataFrame
+    filtered_stocks.loc[:, 'avg_roe'] = roe_list
+    filtered_stocks.loc[:, 'positive_cash_flow'] = cash_flow_list
+    filtered_stocks.loc[:, 'debt_ratio'] = debt_ratio_list
+    filtered_stocks.loc[:, 'is_st'] = st_filter_list
+    
+    # 计算行业中位数资产负债率
+    valid_debt_ratios = [r for r in debt_ratio_list if r is not None]
+    if valid_debt_ratios:
+        median_debt_ratio = pd.Series(valid_debt_ratios).median()
+        logger.info(f"行业中位数资产负债率: {median_debt_ratio:.4f}")
+    else:
+        median_debt_ratio = None
+        logger.warning("无法计算行业中位数资产负债率")
+    
+    # 应用质量/安全过滤条件
+    quality_filtered = filtered_stocks.copy()
+    
+    # ROE筛选 - 基于实际数据分布动态设定阈值
+    roe_data = [r for r in roe_list if r is not None]
+    if roe_data:
+        roe_threshold = max(0, pd.Series(roe_data).quantile(0.3))  # ROE较高的30%
+        logger.info(f"ROE动态阈值: >{roe_threshold:.2f}%")
+        # 输出ROE数据统计信息
+        logger.info(f"ROE数据统计: \n{pd.Series(roe_data).describe()}")
+    else:
+        roe_threshold = 0
+        logger.info("无有效ROE数据")
+        
+    roe_filtered = quality_filtered.copy()  # 默认保留所有股票，除非有有效的ROE数据
+    if roe_data:
+        roe_filtered = quality_filtered[
+            (quality_filtered['avg_roe'] > roe_threshold) & 
+            (quality_filtered['avg_roe'].notna())
+        ]
+    logger.info(f"ROE筛选后剩余股票数量: {len(roe_filtered)}")
+    
+    # 经营性现金流筛选 - 适度放宽条件
+    # 允许部分股票现金流为负，只剔除现金流持续为负或严重为负的股票
+    cash_filtered = roe_filtered.copy()  # 暂时不进行现金流严格筛选
+    
+    # 如果有有效现金流数据，做轻度筛选
+    valid_cash_flow = [(i, cf) for i, cf in enumerate(cash_flow_list) if cf is not None]
+    logger.info(f"有效现金流数据数量: {len(valid_cash_flow)}")
+    if valid_cash_flow and len(roe_filtered) > 0:
+        # 计算现金流阈值，允许最多有一个年度为负
+        cash_flow_threshold = -1  # 允许单年度最大负现金流为-1
+        cash_filtered = roe_filtered[
+            (roe_filtered['positive_cash_flow'] == True) | 
+            (roe_filtered['positive_cash_flow'].isna()) |
+            ((roe_filtered['positive_cash_flow'] == False) & (roe_filtered['avg_roe'] > roe_threshold * 1.2 if roe_data else True))
+        ]
+        logger.info(f"现金流筛选后剩余股票数量: {len(cash_filtered)}")
+        
+        # 输出现金流筛选详情用于调试
+        logger.debug("现金流筛选前的股票数据:")
+        for idx, row in roe_filtered.iterrows():
+            logger.debug(f"股票: {row['ts_code']}, positive_cash_flow: {row['positive_cash_flow']}, avg_roe: {row['avg_roe']}")
+    else:
+        logger.info("无有效现金流数据，跳过现金流筛选")
+    
+    # 资产负债率筛选 - 基于行业中位数动态设定阈值，但更加宽松
+    debt_filtered = cash_filtered.copy()
+    logger.info(f"资产负债率筛选前的股票数量: {len(debt_filtered)}")
+    if median_debt_ratio is not None:
+        # 资产负债率阈值设为行业中位数的较高百分比，给更多股票机会
+        debt_threshold = median_debt_ratio * 2.0  # 进一步放宽到200%
+        logger.info(f"行业中位数资产负债率: {median_debt_ratio:.4f}, 资产负债率动态阈值: <{debt_threshold:.2f}%")
+        
+        # 显示筛选前的资产负债率数据用于调试
+        logger.debug("资产负债率筛选前的股票数据:")
+        for idx, row in cash_filtered.iterrows():
+            logger.debug(f"股票: {row['ts_code']}, debt_ratio: {row['debt_ratio']}")
+        
+        debt_filtered = cash_filtered[
+            (cash_filtered['debt_ratio'] < debt_threshold) & 
+            (cash_filtered['debt_ratio'].notna())
+        ]
+        logger.info(f"资产负债率筛选后剩余股票数量: {len(debt_filtered)}")
+    else:
+        logger.info("无法计算资产负债率阈值，跳过资产负债率筛选")
+    
+    # 剔除ST、*ST、重大风险提示的个股
+    quality_filtered = debt_filtered[
+        debt_filtered['is_st'] == False
+    ]
+    logger.info(f"质量/安全二次过滤完成，最终符合条件的股票数量: {len(quality_filtered)}")
+    
+    return quality_filtered, roe_data, median_debt_ratio
+
+def enrich_stock_info(stocks_df, get_stock_basic_info_func=None):
+    """
+    丰富股票信息，添加中文名、所属板块等
+    
+    Args:
+        stocks_df: 股票DataFrame
+        get_stock_basic_info_func: 用于获取股票基本信息的函数
+    """
+    # 获取股票中文名和所属板块
+    stock_info_dict = {}
+    for ts_code in stocks_df['ts_code']:
+        try:
+            basic_info = get_stock_basic_info_func(ts_code=ts_code) if get_stock_basic_info_func else pd.DataFrame()
+            if not basic_info.empty:
+                stock_info_dict[ts_code] = {
+                    'name': basic_info.iloc[0]['name'],
+                    'industry': basic_info.iloc[0]['industry']
+                }
+        except Exception as e:
+            logger.debug(f"获取{ts_code}基本信息时出错: {e}")
+            stock_info_dict[ts_code] = {
+                'name': '未知',
+                'industry': '未知'
+            }
+    
+    # 添加股票中文名和所属板块列
+    stocks_df['股票中文名'] = stocks_df['ts_code'].map(lambda x: stock_info_dict.get(x, {}).get('name', '未知'))
+    stocks_df['所属板块'] = stocks_df['ts_code'].map(lambda x: stock_info_dict.get(x, {}).get('industry', '未知'))
+    
+    # 将ts_code分割为代码和市场代码
+    stocks_df['代码'] = stocks_df['ts_code'].str.split('.').str[0]
+    stocks_df['市场代码'] = stocks_df['ts_code'].str.split('.').str[1]
+    
+    return stocks_df
