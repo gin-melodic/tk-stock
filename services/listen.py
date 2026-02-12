@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 def listen_realtime_data(stocks_df):
     """
     实时监听股票数据
+    对于未闭市时段，会实时获取当日的交易数据
     """
     logger.info("开始实时监听股票数据...")
     print("正在监听以下股票的实时数据:")
@@ -20,21 +21,18 @@ def listen_realtime_data(stocks_df):
     
     while True:
         try:
-            # 获取实时数据 - 只获取筛选后的股票数据
-            realtime_data_list = []
-            # 分批获取数据，每次最多100个股票
-            batch_size = 100
-            for i in range(0, len(ts_codes), batch_size):
-                batch_ts_codes = ts_codes[i:i+batch_size]
-                ts_code_str = ','.join(batch_ts_codes)
-                batch_data = tushare_service.pro.daily(ts_code=ts_code_str)
-                if not batch_data.empty:
-                    realtime_data_list.append(batch_data)
+            # 检查是否在交易时间内
+            if tushare_service.is_weekend():
+                print("\n当前是周末，停止监听")
+                break
             
-            if realtime_data_list:
-                realtime_data = pd.concat(realtime_data_list, ignore_index=True)
-            else:
-                realtime_data = pd.DataFrame()
+            if not tushare_service.is_market_open():
+                print("\n当前不在交易时间，30秒后重试...")
+                time.sleep(30)
+                continue
+            
+            # 获取实时数据 - 使用批量获取实时日K数据函数
+            realtime_data = tushare_service.get_realtime_daily_data_batch(ts_codes)
             
             if not realtime_data.empty:
                 print("\n实时行情数据:")
@@ -62,7 +60,7 @@ def listen_realtime_data(stocks_df):
                         print(f"跌幅最大的股票: {min_change_stock['ts_code']}, 跌幅: {min_change_stock['pct_chg']:.2f}%")
                         print(f"平均成交量: {valid_data['vol'].mean():.0f}")
             else:
-                print("暂无实时数据")
+                print("暂无实时数据（可能不在交易时间）")
             
             # 每隔30秒更新一次
             time.sleep(30)

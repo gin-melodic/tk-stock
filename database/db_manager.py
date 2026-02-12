@@ -68,6 +68,26 @@ def get_history_data_from_cache(ts_code, end_date, limit=31):
     else:
         return None
 
+def get_latest_cached_date(ts_code):
+    """
+    获取缓存中最新的交易日期
+    """
+    try:
+        conn = sqlite3.connect('stock_data.db')
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            SELECT MAX(trade_date) FROM daily_data WHERE ts_code = ?
+        ''', (ts_code,))
+        
+        result = cursor.fetchone()
+        conn.close()
+        
+        return result[0] if result else None
+    except Exception as e:
+        logger.error(f"获取最新缓存日期时出错: {e}")
+        return None
+
 def save_history_data_to_cache(ts_code, hist_df):
     """
     将历史数据保存到缓存

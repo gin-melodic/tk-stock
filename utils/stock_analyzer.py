@@ -4,6 +4,26 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+def calculate_30d_turnover_rate(ts_code, latest_trade_date, get_history_data_func):
+    """
+    计算30日累计换手率
+    """
+    try:
+        hist_df = get_history_data_func(ts_code, latest_trade_date, 31)
+        if len(hist_df) >= 2:
+            # 计算30日累计换手率
+            turnover_rates = hist_df['turnover_rate'].head(30).dropna()
+            if len(turnover_rates) > 0:
+                total_turnover = turnover_rates.sum()
+                return total_turnover
+            else:
+                return None
+        else:
+            return None
+    except Exception as e:
+        logger.debug(f"处理股票{ts_code}的30日换手率时出错: {e}")
+        return None
+
 def calculate_30d_change(ts_code, latest_trade_date, get_history_data_func):
     """
     计算30日涨跌幅
@@ -79,25 +99,33 @@ def get_annual_roe(ts_code, years=3, get_fina_indicator_func=None):
         logger.debug(f"获取{ts_code}的ROE数据时出错: {e}")
         return None
 
-def get_cash_flow(ts_code, years=3, get_fina_indicator_func=None):
+def get_cash_flow(ts_code, years=3, get_cashflow_func=None):
     """
     检查指定股票最近几年的经营性现金流是否连续为正
     
     Args:
         ts_code: 股票代码
         years: 需要检查的年数
-        get_fina_indicator_func: 用于获取财务指标数据的函数
+        get_cashflow_func: 用于获取现金流量表数据的函数 (使用 cashflow API)
     """
     try:
-        # 获取最近几年的财务指标数据
+        # 获取最近几年的现金流量表数据
         current_year = datetime.now().year
         start_year = current_year - years
         
-        # 获取财务指标数据
-        fina_df = get_fina_indicator_func(ts_code=ts_code, start_date=f'{start_year}0101') if get_fina_indicator_func else pd.DataFrame()
+        # 获取现金流量表数据 (n_cashflow_act 在 cashflow API 中，不在 fina_indicator 中)
+        cashflow_df = get_cashflow_func(ts_code=ts_code, start_date=f'{start_year}0101') if get_cashflow_func else pd.DataFrame()
+        
+        if cashflow_df.empty:
+            logger.debug(f"{ts_code}: 现金流量表数据为空")
+            return None
         
         # 提取经营性现金流数据
-        ncf_data = fina_df['n_cashflow_act'].dropna()  # 经营活动产生的现金流量净额
+        if 'n_cashflow_act' not in cashflow_df.columns:
+            logger.debug(f"{ts_code}: 现金流量表中没有 n_cashflow_act 字段")
+            return None
+            
+        ncf_data = cashflow_df['n_cashflow_act'].dropna()  # 经营活动产生的现金流量净额
         
         # 检查最近几年是否连续为正，即使数据不足也尝试处理
         if len(ncf_data) > 0:
@@ -180,7 +208,7 @@ def filter_stocks_by_basic_indicators(df):
     
     return filtered
 
-def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, get_fina_indicator_func=None, get_history_data_func=None):
+def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, get_fina_indicator_func=None, get_history_data_func=None, get_cashflow_func=None):
     """
     根据质量指标筛选股票
     
@@ -189,6 +217,7 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
         get_stock_basic_info_func: 用于获取股票基本信息的函数
         get_fina_indicator_func: 用于获取财务指标数据的函数
         get_history_data_func: 用于获取历史股价数据的函数
+        get_cashflow_func: 用于获取现金流量表数据的函数
     """
     # 获取股票名称用于ST股判断
     stock_names = {}
@@ -205,6 +234,7 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
     cash_flow_list = []
     debt_ratio_list = []
     st_filter_list = []
+    turnover_30d_list = []
     
     index = 0
     for idx, row in filtered_stocks.iterrows():
@@ -216,8 +246,8 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
         avg_roe = get_annual_roe(ts_code, get_fina_indicator_func=get_fina_indicator_func)
         roe_list.append(avg_roe)
         
-        # 检查经营性现金流是否连续为正
-        positive_cash_flow = get_cash_flow(ts_code, get_fina_indicator_func=get_fina_indicator_func)
+        # 检查经营性现金流是否连续为正 (使用 cashflow API)
+        positive_cash_flow = get_cash_flow(ts_code, get_cashflow_func=get_cashflow_func)
         cash_flow_list.append(positive_cash_flow)
         
         # 获取资产负债率
@@ -229,12 +259,23 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
         if ts_code in stock_names:
             is_st = is_st_stock(stock_names[ts_code])
         st_filter_list.append(is_st)
+        
+        # 计算30日累计换手率
+        try:
+            # 使用当前交易日来获取历史数据
+            latest_trade_date = datetime.now().strftime('%Y%m%d')
+            turnover_30d = calculate_30d_turnover_rate(ts_code, latest_trade_date, get_history_data_func)
+        except Exception as e:
+            logger.debug(f"计算{ts_code}的30日换手率时出错: {e}")
+            turnover_30d = None
+        turnover_30d_list.append(turnover_30d)
     
     # 添加到DataFrame
     filtered_stocks.loc[:, 'avg_roe'] = roe_list
     filtered_stocks.loc[:, 'positive_cash_flow'] = cash_flow_list
     filtered_stocks.loc[:, 'debt_ratio'] = debt_ratio_list
     filtered_stocks.loc[:, 'is_st'] = st_filter_list
+    filtered_stocks.loc[:, 'turnover_rate_30d'] = turnover_30d_list
     
     # 计算行业中位数资产负债率
     valid_debt_ratios = [r for r in debt_ratio_list if r is not None]
@@ -312,9 +353,15 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
     else:
         logger.info("无法计算资产负债率阈值，跳过资产负债率筛选")
     
+    # 换手率筛选 - 筛选30日累计换手率高于指定阈值的股票
+    # 注意：我们不会在这里筛选，因为筛选阈值是作为参数传递给run_stock_selection的
+    # 我们只是计算换手率并将其添加到DataFrame中
+    turnover_filtered = debt_filtered.copy()
+    logger.info(f"30日换手率数据已计算，共{len(turnover_filtered)}只股票")
+    
     # 剔除ST、*ST、重大风险提示的个股
-    quality_filtered = debt_filtered[
-        debt_filtered['is_st'] == False
+    quality_filtered = turnover_filtered[
+        turnover_filtered['is_st'] == False
     ]
     logger.info(f"ST股筛选后剩余股票数量: {len(quality_filtered)}")
     

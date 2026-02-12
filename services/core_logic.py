@@ -10,9 +10,43 @@ logger = logging.getLogger(__name__)
 def get_history_data_combined(ts_code, end_date, limit=31):
     """
     结合缓存和API获取历史数据
+    对于未闭市时段，会获取当日的实时数据并合并
     """
     # 首先尝试从缓存获取
     cached_data = db_manager.get_history_data_from_cache(ts_code, end_date, limit)
+    
+    # 检查当前是否在交易时间内（未闭市时段）
+    today = datetime.now().strftime('%Y%m%d')
+    is_unclosed_session = (end_date == today and tushare_service.is_market_open())
+    
+    if is_unclosed_session:
+        logger.debug(f"当前为未闭市时段 {end_date}，将获取实时数据合并")
+        
+        # 获取实时日K数据
+        realtime_data = tushare_service.get_realtime_daily_data(ts_code)
+        
+        if not realtime_data.empty:
+            # 如果有缓存数据，排除今天的数据，用实时数据替换
+            if cached_data is not None and not cached_data.empty:
+                # 移除缓存中当天的旧数据
+                cached_data = cached_data[cached_data['trade_date'] != today]
+                logger.debug(f"移除缓存中当天的旧数据")
+            
+            # 合并实时数据
+            if cached_data is not None and not cached_data.empty:
+                combined_data = pd.concat([cached_data, realtime_data], ignore_index=True)
+            else:
+                combined_data = realtime_data
+            
+            # 按日期排序
+            combined_data = combined_data.sort_values('trade_date', ascending=False)
+            
+            # 如果需要limit限制数量
+            if limit and len(combined_data) > limit:
+                combined_data = combined_data.head(limit)
+            
+            return combined_data
+    
     if cached_data is not None:
         return cached_data
     
@@ -24,7 +58,7 @@ def get_history_data_combined(ts_code, end_date, limit=31):
     
     return api_data
 
-def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_percentile):
+def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_percentile, min_turnover_30d=10.0):
     """
     执行股票筛选
     """
@@ -36,20 +70,23 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
         if not tushare_service.test_token_validity():
             return "错误: Tushare token 无效，请检查你的 token 设置", None
 
-        # 获取当前日期
-        end_date = datetime.now().strftime('%Y%m%d')
-        
-        # 首先尝试从数据库获取当天的筛选结果
-        logger.info("检查数据库中是否有当天的筛选结果")
-        cached_results = db_manager.get_filtered_stocks_from_db(end_date)
-        if cached_results is not None and not cached_results.empty:
-            logger.info(f"从数据库获取到{len(cached_results)}条当天的筛选结果")
-            return "成功从数据库获取筛选结果", cached_results
-
         # 获取最近的交易日期
         latest_trade_date = tushare_service.get_latest_trade_date()
+        
+        # 如果获取不到最近交易日（比如接口异常），则默认使用当天，确保流程继续尝试拉取
         if latest_trade_date is None:
-            return "错误: 无法获取最近的交易日期", None
+            latest_trade_date = datetime.now().strftime('%Y%m%d')
+            logger.warning(f"无法从接口获取最近交易日，将尝试使用当天日期: {latest_trade_date}")
+            
+        # 统一使用交易日期作为 end_date
+        end_date = latest_trade_date
+        
+        # 尝试从数据库获取该交易日的筛选结果
+        logger.info(f"检查数据库中是否有交易日{latest_trade_date}的筛选结果")
+        cached_results = db_manager.get_filtered_stocks_from_db(latest_trade_date)
+        if cached_results is not None and not cached_results.empty:
+            logger.info(f"从数据库获取到{len(cached_results)}条交易日{latest_trade_date}的筛选结果")
+            return f"成功从数据库获取{latest_trade_date}的筛选结果", cached_results
 
         # 获取基本面数据
         df = tushare_service.get_daily_basic_data(latest_trade_date)
@@ -106,9 +143,22 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
                     filtered, 
                     get_stock_basic_info_func=tushare_service.get_stock_basic_info,
                     get_fina_indicator_func=tushare_service.get_fina_indicator,
-                    get_history_data_func=get_history_data_combined)
+                    get_history_data_func=get_history_data_combined,
+                    get_cashflow_func=tushare_service.get_cashflow)
                 
                 if len(quality_filtered) > 0:
+                    # 应用30日换手率筛选
+                    logger.info(f"开始应用30日换手率筛选，阈值: {min_turnover_30d}%")
+                    if 'turnover_rate_30d' in quality_filtered.columns:
+                        turnover_filtered = quality_filtered[
+                            (quality_filtered['turnover_rate_30d'] >= min_turnover_30d) & 
+                            (quality_filtered['turnover_rate_30d'].notna())
+                        ]
+                        logger.info(f"换手率筛选前: {len(quality_filtered)}, 筛选后: {len(turnover_filtered)}")
+                        quality_filtered = turnover_filtered
+                    else:
+                        logger.warning("数据中不包含30日换手率，跳过换手率筛选")
+                    
                     # 丰富股票信息
                     quality_filtered = stock_analyzer.enrich_stock_info(
                         quality_filtered,
@@ -116,7 +166,7 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
                         get_history_data_func=get_history_data_combined)
                     
                     # 定义基础列
-                    base_columns = ['代码', '市场代码', '股票中文名', '所属板块', 'close', 'pe', 'pb', 'total_mv', 'pct_chg_30d', 'avg_roe', 'positive_cash_flow', 'debt_ratio']
+                    base_columns = ['代码', '市场代码', '股票中文名', '所属板块', 'close', 'pe', 'pb', 'total_mv', 'pct_chg_30d', 'avg_roe', 'positive_cash_flow', 'debt_ratio', 'turnover_rate_30d']
                     
                     # 添加近5日涨跌幅列（如果存在）
                     recent_change_columns = [f'近{i}日涨跌幅' for i in range(1, 6) if f'近{i}日涨跌幅' in quality_filtered.columns]
@@ -134,7 +184,8 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
                         'pct_chg_30d': '30日跌幅',
                         'avg_roe': '平均ROE',
                         'positive_cash_flow': '正现金流',
-                        'debt_ratio': '负债比率'
+                        'debt_ratio': '负债比率',
+                        'turnover_rate_30d': '30日换手率'
                     })
                     
                     # 保存结果到数据库
@@ -154,30 +205,25 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
 def get_realtime_data(monitoring_stocks):
     """
     获取实时股票数据（仅获取已选择监控的股票数据）
+    对于未闭市时段，会实时获取当日的交易数据
     """
     try:
         # 检查是否有需要监控的股票
         if monitoring_stocks is None or monitoring_stocks.empty:
             return "无监控股票数据", None
         
+        # 检查是否在交易时间内
+        if tushare_service.is_weekend():
+            return "当前是周末，暂无交易数据", None
+        
+        if not tushare_service.is_market_open():
+            return "当前不在交易时间，暂无实时数据", None
+        
         # 获取监控股票的实时行情数据
         ts_codes = monitoring_stocks['ts_code'].tolist()
         
-        # 分批获取数据，每次最多100个股票
-        realtime_data_list = []
-        batch_size = 100
-        for i in range(0, len(ts_codes), batch_size):
-            batch_ts_codes = ts_codes[i:i+batch_size]
-            ts_code_str = ','.join(batch_ts_codes)
-            # 只获取已选择监控的股票数据，不获取所有股票数据
-            batch_data = tushare_service.pro.daily(ts_code=ts_code_str)
-            if not batch_data.empty:
-                realtime_data_list.append(batch_data)
-        
-        if realtime_data_list:
-            realtime_data = pd.concat(realtime_data_list, ignore_index=True)
-        else:
-            realtime_data = pd.DataFrame()
+        # 使用批量获取实时日K数据函数
+        realtime_data = tushare_service.get_realtime_daily_data_batch(ts_codes)
         
         if not realtime_data.empty:
             # 确保数值列是数值类型
@@ -216,14 +262,35 @@ def get_realtime_data(monitoring_stocks):
 def get_k_line_chart_data(ts_code):
     """
     获取指定股票的K线图数据
+    对于未闭市时段，会包含当日的实时数据
     """
     if not ts_code:
         return None
     
     try:
+        today = datetime.now().strftime('%Y%m%d')
+        
         # 获取最近20个交易日的数据
-        end_date = datetime.now().strftime('%Y%m%d')
+        end_date = today
         k_data = tushare_service.pro.daily(ts_code=ts_code, limit=20)
+        
+        # 检查当前是否在交易时间内（未闭市时段）
+        if tushare_service.is_market_open() and not tushare_service.is_weekend():
+            logger.debug(f"当前为未闭市时段，获取实时数据合并到K线")
+            
+            # 获取实时日K数据
+            realtime_data = tushare_service.get_realtime_daily_data(ts_code)
+            
+            if not realtime_data.empty:
+                # 移除K线数据中当天的旧数据
+                if not k_data.empty:
+                    k_data = k_data[k_data['trade_date'] != today]
+                
+                # 合并实时数据
+                if not k_data.empty:
+                    k_data = pd.concat([k_data, realtime_data], ignore_index=True)
+                else:
+                    k_data = realtime_data
         
         if k_data.empty:
             return None

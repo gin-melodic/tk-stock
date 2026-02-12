@@ -90,10 +90,11 @@ def main():
     # 解析命令行参数
     parser = argparse.ArgumentParser(description='股票筛选程序')
     parser.add_argument('--listen', action='store_true', help='实时监听结果集中的股票数据')
+    parser.add_argument('--min-turnover', type=float, default=10.0, help='最低30日累计换手率阈值（默认10%）')
     args = parser.parse_args()
 
     # 使用核心业务逻辑执行股票筛选
-    status, result_df = core_logic.run_stock_selection(30, 40, 40, 20)
+    status, result_df = core_logic.run_stock_selection(30, 40, 40, 20, min_turnover_30d=args.min_turnover)
     
     if result_df is not None and not result_df.empty:
         print(status)
