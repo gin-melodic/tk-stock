@@ -101,25 +101,63 @@ def yyyymmdd(dt: datetime) -> str:
 
 def fetch_qfq_daily(ts_code: str, start_date: str, end_date: str, max_retry: int = 3) -> pd.DataFrame:
     """
-    pro_bar: 前复权日线行情 adj='qfq'
+    前复权日线行情：改用腾讯财经原生 API 获取前复权数据。
+    这完全规避了东财 (akshare) 对 IP 频次或特征的拦截 (Connection aborted) 
+    且极为快速、稳定。
     """
+    import requests
+    import pandas as pd
+    
+    # date shape 转换 YYYYMMDD -> YYYY-MM-DD
+    start_t = f"{start_date[:4]}-{start_date[4:6]}-{start_date[6:]}"
+    end_t = f"{end_date[:4]}-{end_date[4:6]}-{end_date[6:]}"
+
+    pure_code = ts_code.split('.')[0]
+    market = ts_code.split('.')[1].lower() if '.' in ts_code else 'sz'
+    if market not in ['sh', 'sz', 'bj']:
+        if pure_code.startswith('6'): market = 'sh'
+        elif pure_code.startswith('8') or pure_code.startswith('4') or pure_code.startswith('9'): market = 'bj'
+        else: market = 'sz'
+        
+    symbol = market + pure_code
+    
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,{start_t},{end_t},1000,qfq"
+    
     for k in range(max_retry):
         try:
-            df = ts.pro_bar(
-                ts_code=ts_code,
-                adj="qfq",
-                start_date=start_date,
-                end_date=end_date,
-                freq="D",
-                asset="E",
-            )
-            if df is None or df.empty:
-                return pd.DataFrame()
-            return df
+            r = requests.get(url, timeout=5)
+            data_json = r.json()
+            if data_json.get("code") == 0 and "data" in data_json and symbol in data_json["data"]:
+                data_dict = data_json["data"][symbol]
+                # 腾讯 API 如果该区间无除权除息，大概率会返回 'day' 而不生成 'qfqday' 节点，均兼容读取
+                kline_list = data_dict.get("qfqday", data_dict.get("day", []))
+                
+                if not kline_list:
+                    return pd.DataFrame()
+                    
+                df = pd.DataFrame(kline_list)
+                if len(df.columns) > 6:
+                    df = df.iloc[:, :6]  # 确保只取主要的6列
+                df.columns = ['trade_date', 'open', 'close', 'high', 'low', 'vol']
+                
+                # 兼容原有代码：trade_date需要YYYYMMDD，且浮点处理
+                df['trade_date'] = df['trade_date'].astype(str).str.replace('-', '')
+                df['close'] = df['close'].astype(float)
+                
+                return df
+                
+            if k < max_retry - 1:
+                time.sleep(1)
+                continue
+            return pd.DataFrame()
         except Exception:
             if k == max_retry - 1:
+                import logging
+                logging.getLogger(__name__).warning("Tencent API 遇错连败", exc_info=True)
                 raise
-            time.sleep(1.0 + 0.5 * k)
+            time.sleep(1)
+            
+    return pd.DataFrame()
 
 
 def prep_asc(df: pd.DataFrame) -> pd.DataFrame:

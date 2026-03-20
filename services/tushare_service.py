@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import logging
 from dotenv import load_dotenv
 import os
+from functools import lru_cache
 
 # 加载环境变量
 load_dotenv()
@@ -131,7 +132,7 @@ def get_daily_basic_data(trade_date):
     获取指定交易日的基本面数据
     """
     logger.info("开始获取基本面数据")
-    df = pro.daily_basic(trade_date=trade_date, fields='ts_code,close,pe,pb,total_mv')
+    df = pro.daily_basic(trade_date=trade_date, fields='ts_code,close,pe,pb,total_mv,float_share')
     logger.info(f"获取到{len(df)}条基本面数据")
     
     # 如果当天没有数据，尝试使用前一天的数据
@@ -140,7 +141,7 @@ def get_daily_basic_data(trade_date):
         prev_trade_date = get_previous_trade_date(trade_date)
         if prev_trade_date:
             logger.info(f"使用前一天交易日 {prev_trade_date} 的数据")
-            df = pro.daily_basic(trade_date=prev_trade_date, fields='ts_code,close,pe,pb,total_mv')
+            df = pro.daily_basic(trade_date=prev_trade_date, fields='ts_code,close,pe,pb,total_mv,float_share')
             logger.info(f"从前一天获取到{len(df)}条基本面数据")
     
     return df
@@ -166,6 +167,7 @@ def get_previous_trade_date(target_date):
         logger.error(f"获取{target_date}的前一个交易日时出错: {e}")
         return None
 
+@lru_cache(maxsize=1024)
 def get_stock_basic_info(ts_code):
     """
     获取股票基本信息
@@ -177,6 +179,7 @@ def get_stock_basic_info(ts_code):
         logger.debug(f"获取{ts_code}基本信息时出错: {e}")
         return pd.DataFrame()
 
+@lru_cache(maxsize=1024)
 def get_fina_indicator(ts_code, start_date=None):
     """
     获取财务指标数据
@@ -188,6 +191,7 @@ def get_fina_indicator(ts_code, start_date=None):
         logger.debug(f"获取{ts_code}的财务指标数据时出错: {e}")
         return pd.DataFrame()
 
+@lru_cache(maxsize=1024)
 def get_cashflow(ts_code, start_date=None):
     """
     获取现金流量表数据

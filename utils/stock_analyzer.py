@@ -4,18 +4,27 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-def calculate_30d_turnover_rate(ts_code, latest_trade_date, get_history_data_func):
+def calculate_30d_turnover_rate(ts_code, latest_trade_date, get_history_data_func, current_float_share=None):
     """
     计算30日累计换手率
     """
     try:
         hist_df = get_history_data_func(ts_code, latest_trade_date, 31)
-        if len(hist_df) >= 2:
-            # 计算30日累计换手率
-            turnover_rates = hist_df['turnover_rate'].head(30).dropna()
-            if len(turnover_rates) > 0:
-                total_turnover = turnover_rates.sum()
+        if hist_df is not None and len(hist_df) >= 2:
+            if current_float_share and current_float_share > 0 and 'vol' in hist_df.columns:
+                # 'vol' unit is 'hands' (100 shares), 'float_share' unit is 10000 shares
+                total_vol = hist_df['vol'].head(30).sum()
+                # turnover_rate % = total_vol * 100 / (float_share * 10000) * 100
+                total_turnover = total_vol / current_float_share
                 return total_turnover
+            elif 'turnover_rate' in hist_df.columns:
+                # 计算30日累计换手率
+                turnover_rates = hist_df['turnover_rate'].head(30).dropna()
+                if len(turnover_rates) > 0:
+                    total_turnover = turnover_rates.sum()
+                    return total_turnover
+                else:
+                    return None
             else:
                 return None
         else:
@@ -264,7 +273,8 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
         try:
             # 使用当前交易日来获取历史数据
             latest_trade_date = datetime.now().strftime('%Y%m%d')
-            turnover_30d = calculate_30d_turnover_rate(ts_code, latest_trade_date, get_history_data_func)
+            float_share = row.get('float_share')
+            turnover_30d = calculate_30d_turnover_rate(ts_code, latest_trade_date, get_history_data_func, current_float_share=float_share)
         except Exception as e:
             logger.debug(f"计算{ts_code}的30日换手率时出错: {e}")
             turnover_30d = None
@@ -289,18 +299,18 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
     # 应用质量/安全过滤条件
     quality_filtered = filtered_stocks.copy()
     
-    # ROE筛选 - 基于实际数据分布动态设定阈值
+    # ROE筛选 - 基于实际数据分布动态设定相对宽松的阈值（过滤倒数10%即可）
     roe_data = [r for r in roe_list if r is not None]
     if roe_data:
-        roe_threshold = max(0, pd.Series(roe_data).quantile(0.3))  # ROE较高的30%
-        logger.info(f"ROE动态阈值: >{roe_threshold:.2f}%")
+        roe_threshold = max(0, pd.Series(roe_data).quantile(0.1))  # 最低ROE容忍要求
+        logger.info(f"ROE动态宽松阈值: >{roe_threshold:.2f}%")
         # 输出ROE数据统计信息
         logger.info(f"ROE数据统计: \n{pd.Series(roe_data).describe()}")
     else:
         roe_threshold = 0
         logger.info("无有效ROE数据")
         
-    roe_filtered = quality_filtered.copy()  # 默认保留所有股票，除非有有效的ROE数据
+    roe_filtered = quality_filtered.copy()
     if roe_data:
         roe_filtered = quality_filtered[
             (quality_filtered['avg_roe'] > roe_threshold) & 
@@ -326,9 +336,9 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
         logger.info(f"现金流筛选后剩余股票数量: {len(cash_filtered)}")
         
         # 输出现金流筛选详情用于调试
-        logger.debug("现金流筛选前的股票数据:")
+        logger.info("现金流筛选前的股票数据:")
         for idx, row in roe_filtered.iterrows():
-            logger.debug(f"股票: {row['ts_code']}, positive_cash_flow: {row['positive_cash_flow']}, avg_roe: {row['avg_roe']}")
+            logger.info(f"股票: {row['ts_code']}, positive_cash_flow: {row['positive_cash_flow']}, avg_roe: {row['avg_roe']}")
     else:
         logger.info("无有效现金流数据，跳过现金流筛选")
     
@@ -341,9 +351,9 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
         logger.info(f"行业中位数资产负债率: {median_debt_ratio:.4f}, 资产负债率动态阈值: <{debt_threshold:.2f}%")
         
         # 显示筛选前的资产负债率数据用于调试
-        logger.debug("资产负债率筛选前的股票数据:")
+        logger.info("资产负债率筛选前的股票数据:")
         for idx, row in cash_filtered.iterrows():
-            logger.debug(f"股票: {row['ts_code']}, debt_ratio: {row['debt_ratio']}")
+            logger.info(f"股票: {row['ts_code']}, debt_ratio: {row['debt_ratio']}")
         
         debt_filtered = cash_filtered[
             (cash_filtered['debt_ratio'] < debt_threshold) & 
@@ -365,61 +375,51 @@ def filter_stocks_by_quality(filtered_stocks, get_stock_basic_info_func=None, ge
     ]
     logger.info(f"ST股筛选后剩余股票数量: {len(quality_filtered)}")
     
-    # 添加近3个交易日连续下跌的筛选条件
+    # 添加短期均线（MA20）多头/右侧企稳条件，取代原有左侧连续大跌条件
     if get_history_data_func:
-        three_days_down_filtered = []
-        down_check_count = 0
-        down_match_count = 0
+        momentum_filtered = []
+        momentum_check_count = 0
+        momentum_match_count = 0
         
         for idx, row in quality_filtered.iterrows():
             ts_code = row['ts_code']
             try:
-                # 获取最近5个交易日的数据（确保能取到至少3个交易日）
-                hist_df = get_history_data_func(ts_code, datetime.now().strftime('%Y%m%d'), 5)
-                down_check_count += 1
+                # 获取最近22个交易日的数据以计算MA20均线
+                hist_df = get_history_data_func(ts_code, datetime.now().strftime('%Y%m%d'), 22)
+                momentum_check_count += 1
                 
-                # 默认保留股票，除非明确知道不符合条件
                 should_keep = True
                 
-                if len(hist_df) >= 3:
-                    # 检查最近3个交易日是否每天都下跌（开盘价高于收盘价）
-                    last_3_days = hist_df.head(3)
-                    is_down_3_days = True
+                if len(hist_df) >= 20:
+                    current_close = hist_df.iloc[0]['close']
+                    ma20 = hist_df['close'].head(20).mean()
+                    ratio = current_close / ma20 if ma20 > 0 else 0
                     
-                    # 检查每日是否下跌：每日开盘价应该高于收盘价
-                    for i in range(len(last_3_days)):
-                        open_price = last_3_days.iloc[i]['open']
-                        close_price = last_3_days.iloc[i]['close']
-                        # 如果开盘价小于等于收盘价，则当天没有下跌
-                        if open_price <= close_price:
-                            is_down_3_days = False
-                            break
+                    logger.info(f"动量检测 - {ts_code}: 收盘价={current_close:.2f}, MA20={ma20:.2f}, 比率={ratio:.4f}")
                     
-                    if is_down_3_days:
-                        three_days_down_filtered.append(idx)
-                        down_match_count += 1
+                    # 右侧企稳信号：短期收盘价站上MA20或在其极小范围之内（放宽10%）
+                    if ratio >= 0.90:
+                        momentum_match_count += 1
                         should_keep = True
                     else:
                         should_keep = False
                 else:
-                    # 数据不足，无法判断，暂时保留
-                    three_days_down_filtered.append(idx)
+                    # 数据不足暂时放行
                     should_keep = True
-                    
-                if should_keep and idx not in three_days_down_filtered:
-                    three_days_down_filtered.append(idx)
+                
+                if should_keep:
+                    momentum_filtered.append(idx)
                     
             except Exception as e:
-                logger.debug(f"检查{ts_code}近3日涨跌情况时出错: {e}")
-                # 出错时暂时保留该股票
-                three_days_down_filtered.append(idx)
+                logger.info(f"检查{ts_code}均线系统时出错: {e}")
+                momentum_filtered.append(idx)
         
         # 应用筛选结果
-        quality_filtered = quality_filtered.loc[three_days_down_filtered]
-        logger.info(f"检查近3日连续下跌的股票数量: {down_check_count}, 符合条件的数量: {down_match_count}")
-        logger.info(f"近3日连续下跌筛选后剩余股票数量: {len(quality_filtered)}")
+        quality_filtered = quality_filtered.loc[momentum_filtered]
+        logger.info(f"均线企稳分析样本数: {momentum_check_count}, 符合MA20动量条件的数量: {momentum_match_count}")
+        logger.info(f"企稳右侧筛选后剩余股票数量: {len(quality_filtered)}")
     else:
-        logger.info("未提供历史数据获取函数，跳过近3日连续下跌筛选")
+        logger.info("未提供历史数据获取函数，跳过均线动量筛选")
 
     logger.info(f"质量/安全二次过滤完成，最终符合条件的股票数量: {len(quality_filtered)}")
     

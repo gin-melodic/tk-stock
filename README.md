@@ -1,133 +1,82 @@
-# Smart Stock Selection System
+# 📊 A股量化基本面选股与胜率分析系统
 
-An intelligent stock screening and monitoring system built with Python, integrating Tushare financial data API, Gradio web interface, and SQLite database caching.
+本项目是一个基于 [TuShare](https://tushare.pro/) 和 [AkShare](https://akshare.akfamily.xyz/) 数据源的 A 股量化选股与回测辅助工具。前端采用 Gradio 构建，提供一站式的“条件选股 -> 实时行情监控 -> 历史胜率回测 -> K线图查看”的可视化工作流。
 
-## Features
+经过最新一次策略重构，本系统抛弃了传统的“左侧无差别接飞刀”和“多头严苛取交集”逻辑，转而采用**综合排位打分制**结合**右侧均线企稳动能**，旨在兼顾绝对价值与短线胜率。
 
-- **Intelligent Stock Screening**: Screen A-share stocks based on multiple financial indicators:
-  - Market capitalization percentile
-  - PE ratio percentile
-  - PB ratio percentile
-  - 30-day decline percentile
-  - Quality metrics including ROE and debt ratio
+---
 
-- **Real-time Monitoring**: Monitor selected stocks in real-time with live price updates
-- **Interactive Dashboard**: Built with Gradio for easy interaction and visualization
-- **K-line Charts**: View detailed K-line charts for individual stocks
-- **Data Caching**: SQLite database caching to reduce API calls and improve performance
+## 🔍 核心选股算法与逻辑
 
-## Architecture
+现有的选股流程分为“安全与初筛”、“质量复筛”、“右侧均线动量”与“活跃度过滤”四个核心阶段。
 
-```
-smart-stock-selection/
-├── main.py              # Console application entry point
-├── web_app.py           # Web application with Gradio interface
-├── services/
-│   ├── core_logic.py    # Core business logic
-│   └── tushare_service.py # Tushare API wrapper
-├── database/
-│   └── db_manager.py    # Database operations
-└── utils/
-    └── stock_analyzer.py # Stock analysis utilities
-```
+### 阶段一：前置安全规则与综合排位打分（初筛）
+1. **基础安全护城河**：
+   - 排除 ST / *ST / 退市风险股票。
+   - 排除亏损股（严格要求 PE > 0）。
+   - 剔除微盘股（要求总市值 ≥ 20 亿元人民币，规避流动性枯竭与剧烈操纵风险）。
+2. **多因子排位打分制（Scoring System）**：
+   系统不再强求一只股票必须“同时”满足各个因子的绝对分位线，而是计算其在全市场的相对位次：
+   - 分别计算个股市值（`MV`）、市盈率（`PE`）、市净率（`PB`）、近30日涨跌幅（`pct_chg_30d`）在全市场中的百分位排名（0~100）。
+   - 计算**综合价值分**：`val_score = pe_pct + pb_pct + mv_pct + pct_chg_pct`。得分越低，说明该股在全市场中相对越低估、越超跌。
+   - 只要个股的总得分 `val_score` 小于或等于前端用户设定的滑块总和（`threshold_sum`），即视为入围。
+   - 为保证后续计算性能，系统默认仅截取 `val_score` 得分最优的前 300 只股票进入下一轮。
 
-## Prerequisites
+### 阶段二：基本面质量防暴雷（二筛）
+初筛过滤出的是“便宜且超跌”的股票，二筛旨在剔除其中的“价值陷阱”（基本面恶化）：
+1. **ROE（净资产收益率）基础底线**：
+   - 不再苛求股票的 ROE 必须跑赢全市场中位数，仅要求近 3 年平均 `ROE > 0`，保证主营业务具备基础盈利能力。
+2. **财务杠杆与负债监控**：
+   - 动态监控资产负债率，要求 `负债率 <= max(80%, 1.5 * 市场中位数负债率)`。允许适度杠杆，但坚决规避负债率极高的暴雷风险标的。
+3. **经营现金流监控**：
+   - 考察近年经营性现金流，配合 ROE 表现，容忍非致命性的单年负现金流，但剔除长期烧钱且不盈利的标的。
 
-- Python 3.7+
-- Tushare Pro API token (free registration at [Tushare](https://tushare.pro/))
-- Required Python packages:
-  ```
-  tushare
-  pandas
-  gradio
-  plotly
-  python-dotenv
-  ```
+### 阶段三：短线企稳动量因子（右侧过滤）
+彻底摒弃过去“必须连续 3 日收阴线大跌”的抄底逻辑，加入右侧顺势机制以提高短期胜率：
+- 获取个股过去 22 个交易日的数据，计算 **20日均线（MA20）**。
+- **动量企稳条件**：要求个股最新收盘价至少位于 `MA20 * 0.95` 之上。这意味着该股的急速杀跌阶段已经减缓，股价在 20 日均线附近获得支撑，或者已经向上突破多头排列，顺势做多的 10 日胜率远高于盲目左侧接针。
 
-## Installation
+### 阶段四：流动性与资金活跃度过滤（三筛）
+股票必须有资金关注才能走出趋势：
+- 对于通过上述所有筛选的股票，提取其**近30日累计换手率**。
+- 取所有候选股票的换手率中位数，**剔除换手率低于该中位数的后 50% 个股**，只保留交易最活跃、抛压换手充分的前半部分标的。
 
-1. Clone the repository:
+---
+
+## 📈 胜率分析计算条件
+
+本系统的“胜率分析”模块用于帮助验证这批选出的股票在相似结构下的历史回测表现，预测短线（默认10交易日）盈亏概率。
+
+### 1. 核心计算定义
+- **回测区间**：系统会拉取候选股票过去 N 年（默认为 3 年，前端可调）的前复权日线（qfq）历史数据。
+- **共同交易日对齐**：为了防止次新股数据不足导致的时间周期不统一问题，系统会自动截取所有候选股票在回测期间内的**重合交易日区间**（Common Interval），确保盈亏概率的比较处于相同的宏观大盘背景下。
+- **10 日胜率判定**：
+  在共同的历史区间内，滚动遍历每一个交易日，计算股票未来 10 个交易日后的涨跌幅 `( fwd_ret = close.shift(-10) / close - 1.0 )`。如果 `fwd_ret > 0`，则判定该样本点为“胜（Win）”。
+
+### 2. 输出展示指标
+胜率分析模块不仅输出胜率，还展示相关的风险收益画像特征，按“10日胜率”与“测试样本数”降序排列：
+* **10日胜率**：正收益天数 / 有效样本总数。
+* **样本数**：该股票在历史共同区间内累积的回测交易日天数。
+* **平均收益**：买入后持有 10 个交易日的历史平均收益率。
+* **收益标准差**：未来 10 日收益的波动率（衡量个股股性与风险）。
+* **距250日高点**：`最新收盘价 / 过去250个交易日最高价`，数值越接近 1 则个股处于近一年顶部，数值越小说明仍处于大幅超跌相对底部。
+* **MA20 / MA60 相关**：展示当前的 MA20、MA60 均线绝对位置，以及股价是否已站上均线系统（判别长短线多空趋势）。
+* **60日最大回撤**：最近 60 个交易日内，股价从最高点回落的最大百分比幅度，用于衡量近期的极限抗风险能力。
+
+---
+
+## 🛠️ 如何使用系统
+
+1. **环境准备**：
+   - 本项目依赖 Python 独立虚拟环境（请在 `stock` Conda 环境中运行）。
+   - 环境中必须配置好 `.env` 文件，输入有效的 `TUSHARE_TOKEN=<你的Token>`。
+2. **启动应用**：
    ```bash
-   git clone <repository-url>
-   cd smart-stock-selection
+   conda run -n stock python web_app.py
    ```
-
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. Create a `.env` file in the project root and add your Tushare token:
-   ```
-   TUSHARE_TOKEN=your_tushare_token_here
-   ```
-
-## Usage
-
-### Web Application (Recommended)
-
-Run the web interface:
-```bash
-python web_app.py
-```
-
-Access the application at `http://localhost:7860` in your browser.
-
-#### Web Interface Features:
-
-1. **Smart Stock Selection Tab**:
-   - Adjust sliders to set screening criteria
-   - Click "Start Selection" to screen stocks
-   - View results in a table with key financial metrics
-
-2. **Monitoring Tab**:
-   - Set refresh interval for real-time data
-   - Start/stop monitoring of selected stocks
-   - View real-time price updates
-   - Click on any stock row to view its K-line chart
-
-### Console Application
-
-Run the console application:
-```bash
-python main.py [--listen]
-```
-
-Options:
-- `--listen`: Enable real-time monitoring of selected stocks
-
-## How It Works
-
-1. **Stock Screening Process**:
-   - Fetch latest trading date and daily basic data from Tushare
-   - Calculate 30-day decline percentage for each stock
-   - Apply percentile-based filters according to user settings
-   - Perform quality filtering based on ROE and debt ratios
-   - Enrich data with stock names and sector information
-   - Cache results in SQLite database
-
-2. **Real-time Monitoring**:
-   - Fetch real-time quotes for selected stocks
-   - Display key metrics including current price, changes, and volume
-   - Update data at user-defined intervals
-
-3. **Data Visualization**:
-   - Interactive tables for stock screening results
-   - K-line charts with price and volume subplots
-   - Real-time countdown to next data refresh
-
-## Technical Details
-
-- Uses Tushare Pro API for financial data
-- Implements local SQLite caching to minimize API usage
-- Built with Gradio for responsive web interface
-- Utilizes Plotly for interactive financial charts
-- Modular design separating data access, business logic, and UI layers
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+   默认启动在本地服务 `http://127.0.0.1:7860/`。
+3. **操作流**：
+   - **选股 Tab**：根据当前板块风格微调市值、PE、跌幅的宽松度滑块，点击筛选 -> 加入监控。
+   - **实时行情 Tab**：对监控列表中的标的进行盘中快速盯盘（调用免费快速的 API 返回最新涨跌幅）。
+   - **胜率分析 Tab**：一键执行后台历史回溯，验证此批股票的历史股性。
+   - **K 线图 Tab**：单独输入股票代码，快速检视单票 K 线的均线图形结构。
