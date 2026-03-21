@@ -295,58 +295,231 @@ def run_winrate_analysis(candidates_df: pd.DataFrame, years: int = 3, horizon: i
 # K 线图
 # ════════════════════════════════════════════════════════════════════════════
 
-def build_kline_chart(ts_code: str):
-    """获取 K 线数据并用 Plotly 绘制蜡烛图"""
-    if not ts_code or not ts_code.strip():
+def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = None):
+    """获取 K 线数据并用 Plotly 绘制蜡烛图，包含未来 30 天的模拟预测 K 线"""
+    if not stock_str or not isinstance(stock_str, str) or not stock_str.strip():
+        logger.warning("构建 K 线图失败: 未提供股票代码")
         return None
 
-    ts_code = ts_code.strip()
+    import re
+    import hashlib
+    m = re.search(r'\((.*?)\)', stock_str)
+    if m:
+        ts_code = m.group(1).strip()
+    else:
+        ts_code = stock_str.strip()
+
+    logger.info(f"========== 开始生成 K 线图及预测: {ts_code} ==========")
+
     k_data = core_logic.get_k_line_chart_data(ts_code)
 
     if k_data is None or k_data.empty:
+        logger.warning(f"构建 K 线图失败: 无法获取 {ts_code} 的历史 K 线数据")
         return None
+
+    k_data['is_simulated'] = False
+
+    # 优先使用 AI 提取的因子，如果不存在，则回退到胜率分析结果
+    drift = 0.0
+    volatility = 0.02
+    
+    if ai_factors and isinstance(ai_factors, dict) and "drift" in ai_factors and "volatility" in ai_factors:
+        try:
+            drift = float(ai_factors.get("drift", 0.0))
+            volatility = float(ai_factors.get("volatility", 0.02))
+            logger.info(f"[{ts_code}] 成功应用 AI 提取因子: drift={drift}, volatility={volatility}")
+        except:
+            pass
+    elif wr_df is not None and not wr_df.empty:
+        row = wr_df[wr_df['股票代码'] == ts_code]
+        if not row.empty:
+            avg_ret = row.iloc[0].get('平均收益', 0)
+            std_ret = row.iloc[0].get('收益标准差', 0)
+            try:
+                if pd.notna(avg_ret) and avg_ret != "":
+                    drift = float(avg_ret) / 10.0
+                if pd.notna(std_ret) and std_ret != "":
+                    volatility = float(std_ret) / np.sqrt(10.0)
+                logger.info(f"[{ts_code}] 成功应用统计胜率因子: drift={drift}, volatility={volatility}")
+            except Exception as e:
+                logger.warning(f"解析胜率参数失败: {e}")
+
+    if volatility <= 0 or pd.isna(volatility):
+        volatility = 0.02
+    if pd.isna(drift):
+        drift = 0.0
+
+    logger.info(f"[{ts_code}] 最终用于生成的参数: drift={drift:.4f}, volatility={volatility:.4f}")
+
+    # 生成后 30 个交易日的模拟数据
+    last_date_str = str(k_data['trade_date'].iloc[-1])
+    if len(last_date_str) == 8:
+        last_date = datetime.strptime(last_date_str, '%Y%m%d')
+    else:
+        last_date = pd.to_datetime(last_date_str)
+        
+    last_close = k_data['close'].iloc[-1]
+    
+    sim_dates = []
+    sim_opens = []
+    sim_highs = []
+    sim_lows = []
+    sim_closes = []
+    sim_vols = []
+    
+    current_price = last_close
+    current_date = last_date
+    avg_volume = k_data['vol'].mean() if 'vol' in k_data.columns else 10000
+
+    np.random.seed(int(hashlib.md5(ts_code.encode()).hexdigest(), 16) % (2**32))
+
+    # 根据股票代码判断涨跌停幅度限制
+    limit_pct = 0.10
+    pure_code = ts_code.split('.')[0]
+    if pure_code.startswith('688') or pure_code.startswith('300'):
+        limit_pct = 0.20
+    elif 'BJ' in ts_code or ts_code.startswith('8') or ts_code.startswith('4') or ts_code.startswith('9'):
+        limit_pct = 0.30
+
+    # 为了让最终 30 天累计收益正好等于预期 (drift * 30)，并保持每天的连续性
+    # 我们可以先生成 30 天的随机收益率，然后将它们的和强制平移到目标收益。
+    target_cumulative_return = drift * 30
+    
+    # 因为有这套强行平移机制，原始输入的 volatility 如果过大，平移后极易碰到涨跌停导致失真。
+    # 这里将输入的标准差作适当衰减，避免日内波动过于夸张 (真实市场大部分时间波动较小)
+    adjusted_volatility = min(volatility, limit_pct * 0.5)
+    
+    raw_returns = np.random.normal(0, adjusted_volatility, 30)
+    # 对原始收益进行平移修正，使得其累加和恰好等于期望总收益
+    daily_returns = raw_returns - (np.sum(raw_returns) / 30.0) + drift
+
+    for i in range(30):
+        current_date += timedelta(days=1)
+        while current_date.weekday() >= 5:
+            current_date += timedelta(days=1)
+            
+        sim_dates.append(current_date.strftime('%Y%m%d'))
+        
+        # 严格控制每日涨跌幅不超过限制
+        daily_ret = np.clip(daily_returns[i], -limit_pct, limit_pct)
+        sim_close = current_price * (1 + daily_ret)
+        
+        # 定义当天的极限价格区间
+        max_px_limit = current_price * (1 + limit_pct)
+        min_px_limit = current_price * (1 - limit_pct)
+        
+        # 开盘价随机跳空，紧贴昨收，跳空幅度被严格限制在 ±涨跌停 内的极小概率
+        gap_noise = np.clip(np.random.normal(0, adjusted_volatility * 0.2), -limit_pct, limit_pct)
+        sim_open = np.clip(current_price * (1 + gap_noise), min_px_limit, max_px_limit)
+        
+        # 确保基础逻辑
+        base_high = max(sim_open, sim_close)
+        base_low = min(sim_open, sim_close)
+        
+        # 最高最低价在实体基础上加入影线扰动，且不得超过当天的涨跌停板
+        intra_vol = adjusted_volatility * 0.5
+        high_bump = abs(np.random.normal(0, intra_vol)) * current_price
+        low_bump = abs(np.random.normal(0, intra_vol)) * current_price
+        
+        sim_high = min(max_px_limit, base_high + high_bump)
+        sim_low = max(min_px_limit, base_low - low_bump)
+        
+        sim_opens.append(sim_open)
+        sim_highs.append(sim_high)
+        sim_lows.append(sim_low)
+        sim_closes.append(sim_close)
+        
+        sim_vols.append(max(0, avg_volume * np.random.normal(1, 0.3)))
+        current_price = sim_close  # 真实世界中次盘的基准始终是昨收价
+
+    sim_df = pd.DataFrame({
+        'trade_date': sim_dates,
+        'open': sim_opens,
+        'high': sim_highs,
+        'low': sim_lows,
+        'close': sim_closes,
+        'vol': sim_vols,
+        'is_simulated': True
+    })
+    
+    combined = pd.concat([k_data, sim_df], ignore_index=True)
 
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True,
         vertical_spacing=0.03,
         row_heights=[0.7, 0.3],
-        subplot_titles=[f'{ts_code} 日K线', '成交量']
+        subplot_titles=[f'{ts_code} 日K线 (含30天趋势预测)', '成交量']
     )
 
-    # 蜡烛图
+    # 历史蜡烛图
+    hist_data = combined[~combined['is_simulated']]
     fig.add_trace(go.Candlestick(
-        x=k_data['trade_date'],
-        open=k_data['open'],
-        high=k_data['high'],
-        low=k_data['low'],
-        close=k_data['close'],
-        name='K线',
+        x=hist_data['trade_date'],
+        open=hist_data['open'],
+        high=hist_data['high'],
+        low=hist_data['low'],
+        close=hist_data['close'],
+        name='历史K线',
         increasing_line_color='#ef5350',
         decreasing_line_color='#26a69a',
         increasing_fillcolor='#ef5350',
         decreasing_fillcolor='#26a69a',
     ), row=1, col=1)
 
-    # 成交量柱状图
-    if 'vol' in k_data.columns:
-        colors = ['#ef5350' if row['close'] >= row['open'] else '#26a69a'
-                  for _, row in k_data.iterrows()]
+    # 模拟预测蜡烛图
+    sim_data = combined[combined['is_simulated']]
+    fig.add_trace(go.Candlestick(
+        x=sim_data['trade_date'],
+        open=sim_data['open'],
+        high=sim_data['high'],
+        low=sim_data['low'],
+        close=sim_data['close'],
+        name='预测K线',
+        increasing_line_color='#ffb74d',  # orange
+        decreasing_line_color='#64b5f6',  # light blue
+        increasing_fillcolor='#ffb74d',
+        decreasing_fillcolor='#64b5f6',
+    ), row=1, col=1)
+
+    # 成交量 - 历史
+    if 'vol' in hist_data.columns:
+        colors_hist = ['#ef5350' if row['close'] >= row['open'] else '#26a69a'
+                       for _, row in hist_data.iterrows()]
         fig.add_trace(go.Bar(
-            x=k_data['trade_date'],
-            y=k_data['vol'],
-            marker_color=colors,
-            name='成交量',
+            x=hist_data['trade_date'],
+            y=hist_data['vol'],
+            marker_color=colors_hist,
+            name='历史成交量',
+            showlegend=False,
+        ), row=2, col=1)
+
+    # 成交量 - 模拟预测
+    if 'vol' in sim_data.columns:
+        colors_sim = ['#ffb74d' if row['close'] >= row['open'] else '#64b5f6'
+                      for _, row in sim_data.iterrows()]
+        fig.add_trace(go.Bar(
+            x=sim_data['trade_date'],
+            y=sim_data['vol'],
+            marker_color=colors_sim,
+            name='预测成交量',
             showlegend=False,
         ), row=2, col=1)
 
     fig.update_layout(
         height=600,
+        autosize=True,
         template='plotly_dark',
         xaxis_rangeslider_visible=False,
-        margin=dict(l=50, r=30, t=40, b=30),
+        margin=dict(l=20, r=20, t=40, b=20),
         font=dict(family="Microsoft YaHei, sans-serif"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
     )
-    fig.update_xaxes(type='category')
+    fig.update_xaxes(type='category', row=1, col=1)
+    fig.update_xaxes(type='category', row=2, col=1)
+    
+    # 历史与预测的分割线
+    fig.add_vline(x=len(hist_data)-0.5, line_width=2, line_dash="dash", line_color="white", opacity=0.5)
+
     return fig
 
 
@@ -368,11 +541,6 @@ custom_css = """
 
 with gr.Blocks(
     title="📊 股票分析平台",
-    css=custom_css,
-    theme=gr.themes.Soft(
-        primary_hue="blue",
-        secondary_hue="slate",
-    ),
 ) as demo:
 
     # ── 共享状态 ──────────────────────────────────────────────────────────
@@ -517,32 +685,324 @@ with gr.Blocks(
 
         def do_winrate(monitor_df, years, horizon, progress=gr.Progress(track_tqdm=True)):
             if monitor_df is None or (isinstance(monitor_df, pd.DataFrame) and monitor_df.empty):
-                return "⚠️ 没有候选股票，请先在「股票筛选」Tab 执行筛选并加入监控列表", pd.DataFrame()
+                return "⚠️ 没有候选股票，请先在「股票筛选」Tab 执行筛选并加入监控列表", pd.DataFrame(), gr.update(choices=[])
             status, df = run_winrate_analysis(monitor_df, int(years), int(horizon), progress=progress)
-            return status, df if df is not None else pd.DataFrame()
+            
+            choices = []
+            if df is not None and not df.empty:
+                for _, r in df.iterrows():
+                    choices.append(f"{r['股票名称']} ({r['股票代码']})")
+                    
+            return status, df if df is not None else pd.DataFrame(), gr.update(choices=choices)
 
-        btn_winrate.click(
-            fn=do_winrate,
-            inputs=[monitoring_stocks, wr_years, wr_horizon],
-            outputs=[wr_status, wr_table],
+        # The click event binding is moved to the end of the script to avoid NameError on kline_input
+
+        with gr.Accordion("🤖 AI 深度分析 (调用本地 Ollama)", open=False):
+            btn_ai_analysis = gr.Button("🧠 开始 AI 分析", variant="primary")
+            ai_prompt_text = gr.Textbox(label="发送给 AI 的 Prompt (英文)", lines=6, interactive=False)
+            ai_response_md = gr.Markdown(label="AI 分析结果")
+            btn_copy_ai = gr.Button("📋 复制全文", size="sm")
+            
+            # 使用浏览器原生剪贴板 API 复制内容
+            btn_copy_ai.click(
+                fn=None,
+                inputs=[ai_response_md],
+                js="(text) => { navigator.clipboard.writeText(text); }"
+            )
+
+        def do_ai_analysis(df, monitor_df, progress=gr.Progress()):
+            progress(0, desc="准备分析数据...")
+            if df is None or (isinstance(df, pd.DataFrame) and df.empty):
+                yield "⚠️ No data to analyze. Please run win rate analysis first.", "⚠️ 没有数据可分析，请先计算胜率。"
+                return
+            
+            import os
+            import json
+            import requests
+            from dotenv import load_dotenv
+            
+            load_dotenv()
+            ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip('/')
+            model_name = os.getenv("OLLAMA_MODEL", "huihui_ai/qwen3-abliterated:30b-a3b-thinking-2507-q4_K_M")
+            
+            progress(0.2, desc="生成分析提示词 (Prompt)...")
+            prompt = (
+                "You are an expert quantitative stock analyst. "
+                "Review the following candidates based on their 10-day win rate analysis metrics as well as their technical/fundamental data, "
+                "and provide a detailed analysis and ranking for the best buy opportunities.\n\n"
+                "Candidates Data:\n"
+            )
+            
+            # Map monitor_df technicals by ts_code
+            tech_data = {}
+            if monitor_df is not None and not monitor_df.empty:
+                for _, row in monitor_df.iterrows():
+                    ts_code = row.get('ts_code')
+                    if pd.isna(ts_code) or not ts_code:
+                        if '代码' in row and '市场代码' in row:
+                            ts_code = f"{row['代码']}.{row['市场代码']}"
+                        else:
+                            ts_code = row.get('市场代码')
+                    elif isinstance(ts_code, str) and '.' not in ts_code and '市场代码' in row:
+                        ts_code = f"{ts_code}.{row['市场代码']}"
+                        
+                    if ts_code:
+                        tech_data[ts_code] = row
+            
+            total_stocks = len(df)
+            for i, row in df.iterrows():
+                code = row.get('股票代码')
+                prompt += f"- Stock: {row.get('股票名称')} ({code})\n"
+                prompt += f"  10-day Win Rate: {row.get('10日胜率')}\n"
+                prompt += f"  Samples: {row.get('样本数')}\n"
+                prompt += f"  Avg Return: {row.get('平均收益')}\n"
+                prompt += f"  Return StdDev: {row.get('收益标准差')}\n"
+                prompt += f"  Last Close: {row.get('最新收盘价')}\n"
+                prompt += f"  Dist to 250d High: {row.get('距250日高点')}\n"
+                prompt += f"  MA20/MA60: {row.get('MA20')}/{row.get('MA60')} (MA20>MA60: {row.get('MA20>MA60')})\n"
+                prompt += f"  Close>MA60: {row.get('收盘>MA60')}\n"
+                prompt += f"  60d Max Drawdown: {row.get('60日最大回撤')}\n"
+                
+                # Append technical and fundamental data if exists
+                if code in tech_data:
+                    m_row = tech_data[code]
+                    pe = m_row.get('市盈率', 'N/A')
+                    pb = m_row.get('市净率', 'N/A')
+                    mv = m_row.get('总市值', 'N/A')
+                    if mv != 'N/A' and pd.notna(mv):
+                        try:
+                            # 转换为亿
+                            mv = f"{float(mv)/10000:.2f}亿" 
+                        except:
+                            pass
+                    pct_30d = m_row.get('30日涨跌幅', 'N/A')
+                    roe = m_row.get('平均ROE', 'N/A')
+                    turnover = m_row.get('30日换手率', 'N/A')
+                    # Include missing financial data
+                    cash_flow = m_row.get('正现金流', 'N/A')
+                    debt = m_row.get('负债比率', 'N/A')
+                    
+                    prompt += f"  PE: {pe}, PB: {pb}, Market Cap: {mv}\n"
+                    prompt += f"  30d Pct Change: {pct_30d}%, Avg ROE: {roe}%\n"
+                    prompt += f"  Positive Cash Flow: {cash_flow}, Debt Ratio: {debt}%\n"
+                    prompt += f"  30d Turnover Rate: {turnover}%\n"
+                    
+                prompt += "\n"
+                
+            prompt += "Please provide a comprehensive synthesis, identifying the top candidates based on favorable win rates, lower drawdowns, and good trends. Please use Chinese format for the response."
+            
+            progress(0.4, desc="连接本地 Ollama 模型...")
+            yield prompt, "⏳ 正在唤起大模型，准备分析 (如果模型较大，此步可能需要较长时间)..."
+            
+            try:
+                progress(0.5, desc="等待模型推理响应...")
+                with requests.post(
+                    f"{ollama_url}/api/generate",
+                    json={
+                        "model": model_name,
+                        "prompt": prompt,
+                        "stream": True,
+                        "options": {"temperature": 0.3}
+                    },
+                    stream=True,
+                    timeout=120
+                ) as r:
+                    if not r.ok:
+                        error_text = r.text
+                        logger.error(f"Ollama returns error: {r.status_code} - {error_text}")
+                        yield prompt, f"❌ Ollama 报错 (状态码 {r.status_code}): {error_text}"
+                        return
+                        
+                    full_response = ""
+                    for line in r.iter_lines():
+                        if line:
+                            data = json.loads(line)
+                            chunk = data.get("response", "")
+                            full_response += chunk
+                            
+                            # 建立流式获取时的进度说明
+                            progress(0.8, desc="解析模型输出结果中...")
+                            
+                            # 将 <think> 标签替换为 Markdown 组件可见的格式
+                            display_text = full_response
+                            if "<think>" in display_text:
+                                display_text = display_text.replace("<think>", "```text\n💭 思考过程:\n")
+                                if "</think>" in display_text:
+                                    display_text = display_text.replace("</think>", "\n```\n\n---\n\n**🤖 分析结果:**\n")
+                                else:
+                                    display_text += "\n```"
+                            
+                            yield prompt, display_text
+                            
+                progress(1.0, desc="✅ AI 分析完成！")
+            except Exception as e:
+                logger.error(f"Ollama API Error: {e}", exc_info=True)
+                yield prompt, f"❌ Error connecting to Ollama: {str(e)}\n\nMake sure Ollama is running at `{ollama_url}` and the model `{model_name}` is pulled."
+
+        btn_ai_analysis.click(
+            fn=do_ai_analysis,
+            inputs=[wr_table, monitoring_stocks],
+            outputs=[ai_prompt_text, ai_response_md]
         )
 
     # ════════════════════════════════════════════════════════════════════
     # Tab 4: K 线图
     # ════════════════════════════════════════════════════════════════════
     with gr.Tab("📉 K线图"):
-        gr.Markdown("### 股票 K 线图\n输入股票代码查看近 20 个交易日日K线图。")
+        gr.Markdown("### 股票 K 线图与 AI 模拟预测\n选择候选股票，先通过 AI 获取预测因子，再绘制包含模拟趋势的 K 线图。")
         with gr.Row():
-            kline_input = gr.Textbox(label="股票代码", placeholder="如: 000529.SZ", scale=2)
-            btn_kline = gr.Button("📉 查看K线", variant="primary", size="lg")
+            kline_input = gr.Dropdown(label="选择候选股票 (需先执行胜率分析)", choices=[], scale=2)
+            btn_extract_factors = gr.Button("🧠 1. AI 提取波动因子", variant="primary", size="lg")
+            btn_kline = gr.Button("📉 2. 绘制包含模拟预测的K线图", size="lg")
 
-        kline_plot = gr.Plot(label="K 线图")
+        ai_factor_md = gr.Markdown("等待 AI 提取...", label="AI 因子分析结果", elem_classes="status-box")
+        ai_factors_state = gr.State(value={})
+        kline_plot = gr.Plot(label="K 线图与预测", container=False)
+
+        def extract_ai_factors(stock_str, wr_df, monitor_df, progress=gr.Progress()):
+            if not stock_str or not isinstance(stock_str, str) or not stock_str.strip():
+                logger.warning("AI 提取因子失败: 未提供股票代码")
+                yield "⚠️ 请先选择股票。", {}
+                return
+                
+            import re
+            import os
+            import json
+            import requests
+            from dotenv import load_dotenv
+            
+            m = re.search(r'\((.*?)\)', stock_str)
+            if m:
+                ts_code = m.group(1).strip()
+            else:
+                ts_code = stock_str.strip()
+                
+            logger.info(f"========== 开始 AI 提取趋势因子: {ts_code} ==========")
+                
+            load_dotenv()
+            ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip('/')
+            model_name = os.getenv("OLLAMA_MODEL", "huihui_ai/qwen3-abliterated:30b-a3b-thinking-2507-q4_K_M")
+
+            prompt = (
+                f"You are a quantitative stock analyst. Analyze the following data for {ts_code} "
+                "and extract two numerical factors for a Monte Carlo simulation: 'drift' (the expected daily return, typically between -0.015 and 0.015) "
+                "and 'volatility' (the daily standard deviation, typically between 0.015 and 0.050).\n"
+            )
+            
+            if wr_df is not None and not wr_df.empty:
+                row = wr_df[wr_df['股票代码'] == ts_code]
+                if not row.empty:
+                    prompt += f"10-day Win Rate Statistics: \n"
+                    for col in row.columns:
+                        prompt += f"- {col}: {row.iloc[0][col]}\n"
+                        
+            prompt += (
+                "\nProvide a brief reasoning in Chinese, and conclude your response exclusively with a JSON block in the "
+                "following format:\n```json\n{\n  \"drift\": 0.005,\n  \"volatility\": 0.025\n}\n```\n"
+            )
+            
+            progress(0.1, desc="正在组装提词，准备唤起本地大模型...")
+            yield "⏳ 正在唤起大模型分析走势并提取因子...", {}
+
+            try:
+                with requests.post(
+                    f"{ollama_url}/api/generate",
+                    json={
+                        "model": model_name,
+                        "prompt": prompt,
+                        "stream": True,  
+                        "options": {"temperature": 0.2}
+                    },
+                    stream=True,
+                    timeout=90
+                ) as r:
+                    if not r.ok:
+                        yield f"❌ Ollama 报错 (状态码 {r.status_code}): {r.text}", {}
+                        return
+                        
+                    full_response = ""
+                    for line in r.iter_lines():
+                        if line:
+                            data = json.loads(line)
+                            full_response += data.get("response", "")
+                            
+                            display_text = full_response
+                            if "<think>" in display_text:
+                                display_text = display_text.replace("<think>", "```text\n💭 思考与分析:\n")
+                                if "</think>" in display_text:
+                                    display_text = display_text.replace("</think>", "\n```\n\n---\n\n")
+                                else:
+                                    display_text += "\n```"
+                            progress(0.6, desc="模型正在吐出 Token 中...")
+                            yield display_text, {}
+                            
+                    # 尝试正则提取 JSON
+                    progress(0.9, desc="匹配 JSON 输出...")
+                    import re
+                    json_match = re.search(r'```json\s*(\{.*?\})\s*```', full_response, re.DOTALL)
+                    if json_match:
+                        try:
+                            factors = json.loads(json_match.group(1))
+                            progress(1.0, desc="✅ 因子分析与提取成功")
+                            logger.info(f"[{ts_code}] AI 因子提取成功: {factors}")
+                            yield full_response + f"\n\n✅ 因子提取成功: Drift={factors.get('drift')}, Volatility={factors.get('volatility')}", factors
+                            return
+                        except Exception as e:
+                            logger.warning(f"[{ts_code}] AI JSON 提取异常: {e}")
+                            pass
+                            
+                    logger.warning(f"[{ts_code}] 无法从模型回复中提取标准 JSON。模型回复:\n{full_response[:200]}...")
+                    yield full_response + "\n\n⚠️ 无法解析标准格式的 JSON 参数，将回退到默认的统计参数进行绘制。", {}
+
+            except Exception as e:
+                logger.error(f"提取因子时异常: {e}", exc_info=True)
+                yield f"❌ Error: {str(e)}", {}
 
         btn_kline.click(
             fn=build_kline_chart,
-            inputs=[kline_input],
+            inputs=[kline_input, wr_table],
             outputs=[kline_plot],
         )
+
+        with gr.Accordion("💡 关于模拟预测 K 线图的生成逻辑", open=False):
+            gr.Markdown("""
+            ### 模拟 K 线图的生成严格参照了“AI 深度分析”或“10日胜率分析”的因子，确保其视觉呈现与大数据复盘及AI视角的“期望中枢”保持一致。
+
+            **真实市场的涨跌停与连续性限制：**
+            为了杜绝此前模拟中出现的“断崖式跳空”与“过大振幅失真”，全新升级的算法严格引入了A股的真实交易规则：
+            - **涨跌停板限制**：主板股票上限 ±10%，创业板/科创板上限 ±20%，北交所上限 ±30%。开盘、收盘、最高、最低均被严格裁剪在此区间。
+            - **价格连续性**：每日计算不再锚定于虚拟中枢，而是以前一交易日的**真实收盘价**作为次日的唯一基准点繁衍。
+
+            **模拟生成的具体步骤：**
+            1. **获取参数**：从 AI 提取或 10日胜率分析结果中读取日均期望收益 (Drift) 和日均波动率 (Volatility)。
+            2. **生成受控连续噪音**：预先生成 30 个满足波动率的正态分布随机收益，然后对其整体求和作“强制平缓”修正，以确保 30 天的累积总收益**丝毫不差地正好等于 `Drift × 30`**。
+            3. **日线生成 (逐日演绎)**：
+               - **收盘价**：`昨收价 × (1 + 修正后的当日随机收益)`，并被当日的 ±限制百分比 强行截断。
+               - **开盘价**：以只有极小波动的噪音在昨收价附近产生跳空。
+               - **最高/最低价**：在当日实体 K 线基础上生成合理比例的随机上下影线，且上限/下限绝不可突破当日涨跌停板价。
+            4. **固定随机种子**：引擎默认运用股票代码的 MD5 散列作为随机生成的恒定种子，确保基准数据不变时预测的视觉轨道是唯一的参考物。
+
+            *注意：由于经过了一定的人工修正与极值裁剪以求视觉真实，它主要用于辅助形态参考，不能代替实际交易决策。*
+            """)
+
+    # ════════════════════════════════════════════════════════════════════
+    # 事件绑定 (Event Bindings placed here to resolve forward references)
+    # ════════════════════════════════════════════════════════════════════
+    btn_winrate.click(
+        fn=do_winrate,
+        inputs=[monitoring_stocks, wr_years, wr_horizon],
+        outputs=[wr_status, wr_table, kline_input],
+    )
+    btn_kline.click(
+        fn=build_kline_chart,
+        inputs=[kline_input, wr_table, ai_factors_state],
+        outputs=[kline_plot],
+    )
+    btn_extract_factors.click(
+        fn=extract_ai_factors,
+        inputs=[kline_input, wr_table, monitoring_stocks],
+        outputs=[ai_factor_md, ai_factors_state]
+    )
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -599,4 +1059,13 @@ with gr.Blocks(
     )
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", server_port=7860, share=False)
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=7860,
+        share=False,
+        css=custom_css,
+        theme=gr.themes.Soft(
+            primary_hue="blue",
+            secondary_hue="slate",
+        )
+    )

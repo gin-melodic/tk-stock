@@ -360,8 +360,8 @@ def get_k_line_chart_data(ts_code):
     try:
         today = datetime.now().strftime('%Y%m%d')
 
-        # 获取近 20 个交易日的历史 K 线
-        k_data = tushare_service.pro.daily(ts_code=ts_code, limit=20)
+        # 获取近 60 个交易日的历史 K 线
+        k_data = tushare_service.pro.daily(ts_code=ts_code, limit=60)
 
         # 未闭市时段：拉取实时日K替换当天旧数据
         if tushare_service.is_market_open() and not tushare_service.is_weekend():
