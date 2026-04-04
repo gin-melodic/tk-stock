@@ -2,6 +2,7 @@ import sqlite3
 import logging
 from datetime import datetime
 import pandas as pd
+from io import StringIO
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +60,60 @@ def init_db():
         pass
 
     
+    
+    # 建立 tushare API 请求的本地按日缓存表
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS tushare_cache (
+            api_name TEXT,
+            ts_code TEXT,
+            fetch_date TEXT,
+            data_json TEXT,
+            PRIMARY KEY (api_name, ts_code, fetch_date)
+        )
+    ''')
+
     conn.commit()
     conn.close()
 
-def get_history_data_from_cache(ts_code, end_date, limit=31):
+def get_tushare_cache(api_name, ts_code, fetch_date):
+    """
+    从数据库读取当天的 TuShare API 缓存结果
+    """
+    try:
+        conn = sqlite3.connect('stock_data.db')
+        cursor = conn.cursor()
+        cursor.execute("SELECT data_json FROM tushare_cache WHERE api_name=? AND ts_code=? AND fetch_date=?", (api_name, ts_code, fetch_date))
+        row = cursor.fetchone()
+        conn.close()
+        
+        if row and row[0]:
+            df = pd.read_json(StringIO(row[0]), orient='split')
+            return df
+        return None
+    except Exception as e:
+        logger.error(f"读取 TuShare 缓存时出错({api_name}, {ts_code}): {e}")
+        return None
+
+def set_tushare_cache(api_name, ts_code, fetch_date, df):
+    """
+    将 TuShare API 的结果按日缓存到数据库
+    """
+    try:
+        if df is None or df.empty:
+            return
+        conn = sqlite3.connect('stock_data.db')
+        cursor = conn.cursor()
+        data_json = df.to_json(orient='split', date_format='iso')
+        cursor.execute('''
+            INSERT OR REPLACE INTO tushare_cache (api_name, ts_code, fetch_date, data_json)
+            VALUES (?, ?, ?, ?)
+        ''', (api_name, ts_code, fetch_date, data_json))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error(f"写入 TuShare 缓存时出错({api_name}, {ts_code}): {e}")
+
+def get_history_data_from_cache(ts_code, end_date, limit=31, force_return=False):
     """
     从缓存获取历史数据
     """
@@ -79,8 +130,10 @@ def get_history_data_from_cache(ts_code, end_date, limit=31):
     cached_data = cursor.fetchall()
     conn.close()
     
-    # 如果缓存中有足够数据，并且vol不为空，直接返回
-    if len(cached_data) >= limit:
+    # 如果缓存中有足够数据，或者允许强制返回，并且vol不为空，直接返回
+    if len(cached_data) >= limit or force_return:
+        if len(cached_data) == 0:
+            return None
         df = pd.DataFrame(cached_data, columns=['trade_date', 'close', 'vol'])
         if df['vol'].isnull().any():
             return None
@@ -98,6 +151,26 @@ def get_latest_cached_date(ts_code):
         
         cursor.execute('''
             SELECT MAX(trade_date) FROM daily_data WHERE ts_code = ?
+        ''', (ts_code,))
+        
+        result = cursor.fetchone()
+        conn.close()
+        
+        return result[0] if result else None
+    except Exception as e:
+        logger.error(f"获取最新缓存日期时出错: {e}")
+        return None
+
+def get_earliest_cached_date(ts_code):
+    """
+    获取缓存中最老的交易日期
+    """
+    try:
+        conn = sqlite3.connect('stock_data.db')
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            SELECT MIN(trade_date) FROM daily_data WHERE ts_code = ?
         ''', (ts_code,))
         
         result = cursor.fetchone()

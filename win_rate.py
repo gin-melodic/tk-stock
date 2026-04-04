@@ -176,22 +176,103 @@ def prep_asc(df: pd.DataFrame) -> pd.DataFrame:
     return work
   
 
+import math
+
 def calc_winrate_10d(work_asc: pd.DataFrame, horizon: int = 10):
     if work_asc is None or work_asc.empty or len(work_asc) <= horizon:
-        return np.nan, 0, np.nan, np.nan
+        return np.nan, 0, np.nan, np.nan, 0, np.nan, np.nan
 
     fwd_ret = work_asc["close"].shift(-horizon) / work_asc["close"] - 1.0
     valid = fwd_ret.dropna()
     if valid.empty:
-        return np.nan, 0, np.nan, np.nan
+        return np.nan, 0, np.nan, np.nan, 0, np.nan, np.nan
 
     win_rate = float((valid > 0).mean())
     samples = int(valid.shape[0])
     avg_fwd_ret = float(valid.mean())
     std_fwd_ret = float(valid.std(ddof=0))
-    return win_rate, samples, avg_fwd_ret, std_fwd_ret
+    
+    independent_samples = math.floor(samples / 10)
+    
+    # 95% CI
+    z = 1.96
+    n = max(1, independent_samples)
+    p = win_rate
+    center = (p + (z**2)/(2*n)) / (1 + (z**2)/n)
+    margin = (z * np.sqrt(p*(1-p)/n + (z**2)/(4*n**2))) / (1 + (z**2)/n)
+    ci_low = center - margin
+    ci_high = center + margin
+    
+    return win_rate, samples, avg_fwd_ret, std_fwd_ret, independent_samples, ci_low, ci_high
 
+def compute_analysis_scores(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Pre-compute all scoring fields required for AI analysis.
+    All calculations happen here. LLM receives only final values.
+    """
+    result = df.copy()
 
+    # Create safe columns to avoid division by zero or errors
+    std_dev_safe = result['std_dev'].replace(0, np.nan)
+    max_dd_safe = result['max_drawdown_60d'].abs().replace(0, np.nan)
+
+    # --- Composite score components ---
+    result['risk_adj_return'] = result['avg_return'] / std_dev_safe
+    result['drawdown_score'] = 1.0 / max_dd_safe
+    result['win_adj'] = result['win_rate'] / std_dev_safe
+
+    WEIGHT_WIN_ADJ = 0.5
+    WEIGHT_DRAWDOWN = 0.3
+    WEIGHT_RISK_ADJ = 0.2
+
+    result['composite_score'] = (
+        result['win_adj'] * WEIGHT_WIN_ADJ +
+        result['drawdown_score'] * WEIGHT_DRAWDOWN +
+        result['risk_adj_return'] * WEIGHT_RISK_ADJ
+    )
+
+    # --- Wilson Score 95% CI using independent samples ---
+    z = 1.96
+    # Avoid division by zero when sample_count < 10
+    result['independent_samples'] = (result['sample_count'] // 10).clip(lower=1)
+    n = result['independent_samples']
+    p = result['win_rate']
+    
+    center = (p + z**2 / (2*n)) / (1 + z**2 / n)
+    margin = (z * np.sqrt(p*(1-p)/n + z**2/(4*n**2))) / (1 + z**2 / n)
+    result['ci_low'] = (center - margin).round(4)
+    result['ci_high'] = (center + margin).round(4)
+    result['low_stat_power'] = result['independent_samples'] < 30
+
+    # --- Pre-screening flags (computed in Python, not by LLM) ---
+    result['excluded_negative_return'] = result['avg_return'] <= 0
+    result['excluded_low_winrate'] = result['win_rate'] < 0.50
+    
+    # Safely calculate boolean flags using fillna(False) if some fields are missing
+    if 'turnover_30d' in result.columns:
+        result['flag_high_speculation'] = (result['turnover_30d'] > 150.0).fillna(False)
+    else:
+        result['flag_high_speculation'] = False
+        
+    if 'netprofit_yoy_t0' in result.columns and 'netprofit_yoy_t1' in result.columns:
+        result['flag_value_trap'] = ((result['netprofit_yoy_t0'] < 0) & (result['netprofit_yoy_t1'] < 0)).fillna(False)
+    else:
+        result['flag_value_trap'] = False
+
+    # --- Missing data sentinel: never let LLM fill in missing values ---
+    required_fields = ['avg_return', 'std_dev', 'win_rate', 'max_drawdown_60d']
+    existing_required = [f for f in required_fields if f in result.columns]
+    
+    if existing_required:
+        mask_missing = result[existing_required].isna().any(axis=1)
+    else:
+        mask_missing = pd.Series(False, index=result.index)
+        
+    result.loc[mask_missing, 'composite_score'] = np.nan
+    result['data_complete'] = ~mask_missing
+
+    # Sort descending by composite score
+    return result.sort_values('composite_score', ascending=False)
 def main():
     ts.set_token(TOKEN)
     pro = ts.pro_api()  # noqa: F841
@@ -251,7 +332,7 @@ def main():
         # 截取共同区间
         cut = asc[(asc["trade_date"] >= common_start_date) & (asc["trade_date"] <= end_date)].reset_index(drop=True)
 
-        win_rate, samples, avg_fwd_ret, std_fwd_ret = calc_winrate_10d(cut, horizon=HORIZON)
+        win_rate, samples, avg_fwd_ret, std_fwd_ret, ind_samples, ci_low, ci_high = calc_winrate_10d(cut, horizon=HORIZON)
         
         feat = enrich_risk_features(cut)
 
@@ -264,6 +345,9 @@ def main():
             "horizon_td": HORIZON,
             "win_rate_10d": win_rate,
             "samples": samples,
+            "ind_samples": ind_samples,
+            "ci_low": ci_low,
+            "ci_high": ci_high,
             "avg_fwd_ret": avg_fwd_ret,
             "std_fwd_ret": std_fwd_ret,
             "first_trade_date_common": (cut["trade_date"].iloc[0] if not cut.empty else None),

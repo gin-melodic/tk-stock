@@ -9,8 +9,17 @@ from utils import stock_analyzer
 
 logger = logging.getLogger(__name__)
 
+TURN_UPPER_BOUND = 150.0
 
-def _build_cache_key(mv_percentile, pe_percentile, pb_percentile, pct_chg_percentile):
+PROFIT_DECLINE_YEARS = 2
+PROFIT_YOY_FLOOR = 0.0
+MIN_OUTPUT_CANDIDATES = 5
+
+MA20_MULTIPLIER_BEAR = 0.92
+MA20_MULTIPLIER_NEUTRAL = 0.95
+MA20_MULTIPLIER_BULL = 1.00
+
+def _build_cache_key(mv_percentile, pe_percentile, pb_percentile, pct_chg_percentile, ma20_multiplier=1.00):
     """
     根据筛选参数生成唯一缓存 key（md5 哈希）。
     确保相同交易日但不同参数的查询不会互相污染缓存。
@@ -20,6 +29,7 @@ def _build_cache_key(mv_percentile, pe_percentile, pb_percentile, pct_chg_percen
         "pe": pe_percentile,
         "pb": pb_percentile,
         "pct": pct_chg_percentile,
+        "ma20_mult": ma20_multiplier,
     }
     raw = json.dumps(params, sort_keys=True)
     return hashlib.md5(raw.encode()).hexdigest()[:8]
@@ -69,7 +79,7 @@ def get_history_data_combined(ts_code, end_date, limit=31):
     return api_data
 
 
-def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_percentile):
+def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_percentile, ma20_multiplier_override=None):
     """
     主选股入口。筛选逻辑分为三层：
       1. 估值初筛：市值分位、PE（仅正值）、PB、30日涨跌幅分位
@@ -83,10 +93,32 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
     """
     try:
         db_manager.init_db()
+        
+        bottlenecks = {}
+        def log_stage(stage_name, before, after, is_by_design=False):
+            excluded = before - after
+            bottlenecks[stage_name] = {'before': before, 'after': after, 'excluded': excluded, 'is_by_design': is_by_design}
+            logger.info(f"INFO - [{stage_name}] 前: {before} 只 → 后: {after} 只 (排除 {excluded} 只)")
 
         # 验证 Tushare token 可用性，失败则提前返回
         if not tushare_service.test_token_validity():
             return "错误: Tushare token 无效，请检查 token 设置", None
+
+        # Stage 0: Determine Market Regime and MA20 Multiplier
+        csi_change = tushare_service.get_index_20d_change('399300.SZ')
+        if csi_change is not None:
+            if csi_change < -0.05:
+                regime, auto_val = "BEAR", MA20_MULTIPLIER_BEAR
+            elif csi_change < 0.0:
+                regime, auto_val = "NEUTRAL", MA20_MULTIPLIER_NEUTRAL
+            else:
+                regime, auto_val = "BULL", MA20_MULTIPLIER_BULL
+            logger.info(f"Market Regime Detection (CSI300 20d: {csi_change:.2%}): {regime}, Auto-multiplier would be {auto_val}")
+        else:
+            logger.warning("Failed to detect market regime. Market regime logging skipped.")
+
+        ma20_multiplier = ma20_multiplier_override if ma20_multiplier_override is not None else MA20_MULTIPLIER_NEUTRAL
+        logger.info(f"Applying MA20 multiplier: {ma20_multiplier}")
 
         latest_trade_date = tushare_service.get_latest_trade_date()
         if latest_trade_date is None:
@@ -97,7 +129,7 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
 
         # ── 缓存查询 ──────────────────────────────────────────────────────────
         # 缓存 key 包含参数指纹，确保同一交易日不同参数组合互不干扰
-        cache_key = _build_cache_key(mv_percentile, pe_percentile, pb_percentile, pct_chg_percentile)
+        cache_key = _build_cache_key(mv_percentile, pe_percentile, pb_percentile, pct_chg_percentile, ma20_multiplier)
         logger.info(f"查询缓存: 交易日={latest_trade_date}, 参数指纹={cache_key}")
 
         cached_results = db_manager.get_filtered_stocks_from_db(latest_trade_date, cache_key)
@@ -136,61 +168,69 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
         if 'name' in df.columns:
             before_st = len(df)
             df = df[~df['name'].str.contains('ST', na=False)]
-            logger.info(f"ST 过滤：排除 {before_st - len(df)} 只，剩余 {len(df)} 只")
+            log_stage("Stage 1 - ST过滤", before_st, len(df))
 
         # ── 安全规则二：排除 PE ≤ 0（亏损股）────────────────────────────────
         # 负 PE 天然小于任何正阈值，不过滤会导致亏损股大量混入
         before_pe = len(df)
         df = df[df['pe'] > 0]
-        logger.info(f"PE 正值过滤：排除 {before_pe - len(df)} 只，剩余 {len(df)} 只")
+        log_stage("Stage 1 - PE正值过滤", before_pe, len(df))
 
         # ── 安全规则三：市值下限 20 亿元（单位：万元）───────────────────────
         # 低于 20 亿的标的流动性极差，买卖价差大，不适合本策略
         MIN_MV = 20 * 10000  # 20亿，tushare total_mv 单位为万元
         before_mv = len(df)
         df = df[df['total_mv'] >= MIN_MV]
-        logger.info(f"市值下限过滤（≥20亿）：排除 {before_mv - len(df)} 只，剩余 {len(df)} 只")
+        log_stage("Stage 1 - 市值下限过滤", before_mv, len(df))
 
         # ── 计算 30 日涨跌幅 ──────────────────────────────────────────────────
-        logger.info("开始批量计算 30 日涨跌幅")
+        logger.info("开始批量计算 30 日及 90 日涨跌幅")
         pct_chg_30d_list = []
+        pct_chg_90d_list = []
         success_count = 0
         for idx, code in enumerate(df['ts_code'] if len(df) > 0 else []):
-            pct_chg = stock_analyzer.calculate_30d_change(code, latest_trade_date, get_history_data_combined)
-            pct_chg_30d_list.append(pct_chg)
-            if pct_chg is not None:
+            pct_chg_30 = stock_analyzer.calculate_30d_change(code, latest_trade_date, get_history_data_combined)
+            pct_chg_90 = stock_analyzer.calculate_90d_change(code, latest_trade_date, get_history_data_combined)
+            pct_chg_30d_list.append(pct_chg_30)
+            pct_chg_90d_list.append(pct_chg_90)
+            if pct_chg_30 is not None:
                 success_count += 1
             if (idx + 1) % 100 == 0:
                 logger.info(f"进度: {idx + 1} / {len(df)}，已成功计算 {success_count} 只")
 
         if len(df) > 0:
             df['pct_chg_30d'] = pct_chg_30d_list
-            logger.info(f"30 日涨跌幅计算完成，有效数量: {success_count}")
+            df['pct_chg_90d'] = pct_chg_90d_list
+            logger.info(f"30 日/90 日涨跌幅计算完成，有效数量: {success_count}")
 
         # ── 估值初筛：按排位打分法替代一刀切 ─────────────────────────────────
-        df['pe_pct'] = df['pe'].rank(pct=True) * 100
-        df['pb_pct'] = df['pb'].rank(pct=True) * 100
+        df['valuation'] = df['pe'] * df['pb']
+        df['valuation_pct'] = df['valuation'].rank(pct=True) * 100
         df['mv_pct'] = df['total_mv'].rank(pct=True) * 100
-        df['pct_pct'] = df['pct_chg_30d'].rank(pct=True) * 100
+        df['momentum_pct'] = df['pct_chg_90d'].rank(pct=True) * 100
+        
+        if 'avg_roe' in df.columns:
+            df['quality_pct'] = (-df['avg_roe']).rank(pct=True) * 100
+        else:
+            df['quality_pct'] = 50.0
 
-        df['val_score'] = df['pe_pct'] + df['pb_pct'] + df['mv_pct'] + df['pct_pct']
-        threshold_sum = mv_percentile + pe_percentile + pb_percentile + pct_chg_percentile
+        df['pre_score'] = df['valuation_pct'] + df['mv_pct'] + df['momentum_pct'] + df['quality_pct']
         
         logger.info(
-            f"使用打分制初筛，各项得分权重基准={threshold_sum:.2f}。 "
-            f"如果四项排名百分位数总和 <= 该基准，则入围初筛。"
+            f"使用打分制初筛，预选前300只股票进入二筛（质量分将在二筛后加上）。"
         )
 
-        filtered = df[(df['val_score'] <= threshold_sum) & (df['pe'] > 0)].copy()
+        filtered = df[df['pe'] > 0].copy()
 
         # 为了避免数量过于庞大导致二筛极度缓慢，最多截取按总分最优的前 300 只
+        before_top300 = len(filtered)
         if len(filtered) > 300:
-            filtered = filtered.sort_values('val_score').head(300)
+            filtered = filtered.sort_values('pre_score').head(300)
 
-        logger.info(f"估值初筛（打分制）完成，候选数量: {len(filtered)}")
+        log_stage("Stage 1 - 估值初筛(Top300)", before_top300, len(filtered), is_by_design=True)
 
         if len(filtered) == 0:
-            return "综合打分后未找到首轮候选股票，建议前端放宽滑块要求", None
+            return "初筛后未找到首轮候选股票", None
 
         # ── 质量二筛：ROE / 现金流 / 负债率 ──────────────────────────────────
         logger.info("开始质量二筛（ROE / 现金流 / 负债率、以及短期动量）")
@@ -199,14 +239,16 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
             get_stock_basic_info_func=tushare_service.get_stock_basic_info,
             get_fina_indicator_func=tushare_service.get_fina_indicator,
             get_history_data_func=get_history_data_combined,
-            get_cashflow_func=tushare_service.get_cashflow
+            get_cashflow_func=tushare_service.get_cashflow,
+            ma20_multiplier=ma20_multiplier,
+            bottlenecks=bottlenecks
         )
 
         if roe_data is not None and len(roe_data) > 0 and 'avg_roe' in quality_filtered.columns:
             logger.info("适度收紧 ROE 限制，要求 ROE >= 5%")
             before_roe = len(quality_filtered)
             quality_filtered = quality_filtered[quality_filtered['avg_roe'] >= 5.0]
-            logger.info(f"ROE 大于 5% 基础过滤：排除 {before_roe - len(quality_filtered)} 只，剩余 {len(quality_filtered)} 只")
+            log_stage("Stage 2 - ROE基础过滤", before_roe, len(quality_filtered))
 
         if median_debt_ratio is not None and 'debt_ratio' in quality_filtered.columns:
             # 同样收紧要求，控制负债率
@@ -214,15 +256,31 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
             logger.info(f"收紧负债率绝对限制，上限为 {max_debt:.2f}%")
             before_debt = len(quality_filtered)
             quality_filtered = quality_filtered[quality_filtered['debt_ratio'] <= max_debt]
-            logger.info(f"负债率收紧过滤 (<{max_debt:.2f}%)：排除 {before_debt - len(quality_filtered)} 只，剩余 {len(quality_filtered)} 只")
+            log_stage("Stage 2 - 负债率收紧过滤", before_debt, len(quality_filtered))
 
         if 'positive_cash_flow' in quality_filtered.columns:
             before_cf = len(quality_filtered)
             quality_filtered = quality_filtered[quality_filtered['positive_cash_flow'] == True]
-            logger.info(f"强制正现金流过滤：排除 {before_cf - len(quality_filtered)} 只，剩余 {len(quality_filtered)} 只")
+            log_stage("Stage 2 - 强制正现金流过滤", before_cf, len(quality_filtered))
 
         if len(quality_filtered) == 0:
             return "经质量二筛后无符合条件的股票", None
+
+        # ── 计算最终得分并应用设定阈值 ──────────────────────────────────────
+        logger.info("Stage 2 完成，开始基于全局百分位分布分配 val_score (保持 quality_pct 等四项分位数全局一致)")
+
+        quality_filtered['val_score'] = quality_filtered['valuation_pct'] + quality_filtered['mv_pct'] + quality_filtered['momentum_pct'] + quality_filtered['quality_pct']
+        
+        # Here pe_percentile corresponds to valuation, pb_percentile aligns with quality, pct_chg_percentile maps to momentum
+        threshold_sum = mv_percentile + pe_percentile + pb_percentile + pct_chg_percentile
+        logger.info(f"最终过滤阈值 threshold_sum = {threshold_sum:.2f}")
+
+        before_val = len(quality_filtered)
+        quality_filtered = quality_filtered[quality_filtered['val_score'] <= threshold_sum]
+        log_stage("Stage 2 - 最终打分过滤", before_val, len(quality_filtered))
+
+        if len(quality_filtered) == 0:
+            return "综合打分过滤后无符合条件的股票，建议放宽滑块要求", None
 
         # ── 流动性三筛：30 日换手率（相对过滤，取前 50%）─────────────────────
         if 'turnover_rate_30d' in quality_filtered.columns:
@@ -237,11 +295,22 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
 
                 # 保留换手率 ≥ 中位数的股票（即前 50%）
                 before_turnover = len(quality_filtered)
+
+                # 第一步：排除游资爆炒股票 (upper bound)
+                upper_bound = min(TURN_UPPER_BOUND, 3 * median_turnover)
+                quality_filtered = quality_filtered[
+                    (quality_filtered['turnover_rate_30d'] <= upper_bound) | 
+                    (quality_filtered['turnover_rate_30d'].isna())
+                ]
+                log_stage("Stage 4 - 换手率上限过滤", before_turnover, len(quality_filtered))
+
+                # 第二步：中位数过滤 (lower bound)
+                before_lower = len(quality_filtered)
                 turnover_filtered = quality_filtered[
                     (quality_filtered['turnover_rate_30d'] >= median_turnover) &
                     (quality_filtered['turnover_rate_30d'].notna())
                 ]
-                logger.info(f"换手率过滤（≥中位数 {median_turnover:.2f}%）：{before_turnover} → {len(turnover_filtered)}")
+                log_stage("Stage 4 - 换手率下限过滤", before_lower, len(turnover_filtered))
                 quality_filtered = turnover_filtered
             else:
                 logger.warning("所有候选股票的 turnover_rate_30d 均为空，跳过换手率过滤")
@@ -268,6 +337,11 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
             if f'近{i}日涨跌幅' in quality_filtered.columns
         ]
         all_columns = base_columns + recent_change_columns
+        
+        if 'netprofit_yoy_t0' in quality_filtered.columns:
+            quality_filtered['netprofit_yoy_t0'] = quality_filtered['netprofit_yoy_t0'].apply(lambda x: f"{x:.2f}%" if pd.notnull(x) else "N/A")
+            quality_filtered['netprofit_yoy_t1'] = quality_filtered['netprofit_yoy_t1'].apply(lambda x: f"{x:.2f}%" if pd.notnull(x) else "N/A")
+            all_columns.extend(['netprofit_yoy_t0', 'netprofit_yoy_t1'])
 
         result_df = quality_filtered[all_columns].rename(columns={
             'close':            '收盘价',
@@ -279,10 +353,70 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
             'positive_cash_flow': '正现金流',
             'debt_ratio':       '负债比率',
             'turnover_rate_30d': '30日换手率',
+            '所属板块':          'Industry',
+            'netprofit_yoy_t0': '净利润增速(近期)',
+            'netprofit_yoy_t1': '净利润增速(上期)',
         })
 
         # 将结果持久化到数据库（带参数指纹，避免覆盖其他参数组合的结果）
         db_manager.save_filtered_stocks_to_db(result_df, end_date, cache_key)
+        
+        final_count = len(result_df)
+        if final_count < MIN_OUTPUT_CANDIDATES:
+            bottleneck_stage_name = "未知"
+            bottleneck_excluded = 0
+            bottleneck_before = 0
+            bottleneck_after = 0
+            
+            if bottlenecks:
+                valid_stages = {k: v for k, v in bottlenecks.items() if not v.get('is_by_design', False) and v['before'] > 0}
+                if valid_stages:
+                    bottleneck_stage_name = max(valid_stages, key=lambda k: valid_stages[k]['excluded'] / valid_stages[k]['before'])
+                    bottleneck_info = bottlenecks[bottleneck_stage_name]
+                    bottleneck_excluded = bottleneck_info['excluded']
+                    bottleneck_before = bottleneck_info['before']
+                    bottleneck_after = bottleneck_info['after']
+            
+            suggested_relaxation_action = "请检查各阶段参数设置，当前市场环境可能不适合当前筛选条件组合"
+            if "MA20" in bottleneck_stage_name or "动量" in bottleneck_stage_name:
+                suggested_relaxation_action = "尝试降低 MA20入场阈值系数 至 0.90，或确认当前大盘处于熊市环境"
+            elif "换手率" in bottleneck_stage_name:
+                suggested_relaxation_action = "尝试放宽换手率下限过滤，或扩大初筛候选池至 500 只"
+            elif "ROE" in bottleneck_stage_name:
+                suggested_relaxation_action = "尝试降低 ROE 最低要求，当前市场 ROE 中位数可能偏低"
+            elif "最终打分过滤" in bottleneck_stage_name:
+                suggested_val = threshold_sum + 15
+                suggested_relaxation_action = f"当前综合打分阈值 threshold_sum={threshold_sum:.2f} 过于严格（{bottleneck_before}只中仅{bottleneck_after}只通过）。\n建议将前端滑块总和上调 10-15 分，或在大盘下行期间临时使用宽松模式（建议值: {suggested_val:.2f}）。"
+            elif "利润下滑" in bottleneck_stage_name or "净利润" in bottleneck_stage_name:
+                suggested_relaxation_action = "当前市场中大量股票处于盈利下行周期，考虑放宽至仅要求近1年净利润YoY > 0"
+                
+            warning_msg = (
+                f"⚠️ 筛选结果不足 {MIN_OUTPUT_CANDIDATES} 只（当前: {final_count} 只）。\n\n"
+                f"最大收缩发生在阶段：{bottleneck_stage_name}（排除了 {bottleneck_excluded} 只）。\n\n"
+                f"建议：{suggested_relaxation_action}"
+            )
+            
+            # FIX 3: Append profit decline summary
+            profit_decline_stage = "Stage 2 - 连续利润下滑过滤"
+            if profit_decline_stage in bottlenecks:
+                pd_info = bottlenecks[profit_decline_stage]
+                if pd_info['before'] > 0 and (pd_info['excluded'] / pd_info['before']) > 0.40:
+                    pct = int((pd_info['excluded'] / pd_info['before']) * 100)
+                    warning_msg += (
+                        f"\n\n⚠️ 当前市场中 {pct}% 的低估值候选股处于连续盈利下滑状态，\n"
+                        f"市场性价比显著下降。当前筛选结果反映的是真实市场质量稀缺，而非参数设置问题。"
+                    )
+                
+            warning_obj = {
+                "type": "bottleneck_warning",
+                "final_count": final_count,
+                "bottleneck_stage_name": bottleneck_stage_name,
+                "bottleneck_excluded": bottleneck_excluded,
+                "suggested_relaxation_action": suggested_relaxation_action,
+                "warning_msg": warning_msg
+            }
+            logger.warning(f"最终结果不足 {MIN_OUTPUT_CANDIDATES} 只，最大瓶颈为 {bottleneck_stage_name}")
+            return warning_obj, result_df
 
         return f"筛选完成，共 {len(result_df)} 只股票（交易日={end_date}，参数指纹={cache_key}）", result_df
 

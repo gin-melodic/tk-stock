@@ -64,13 +64,27 @@ def get_history_data_from_api(ts_code, end_date, limit=31):
                     # 保存增量数据到缓存
                     db_manager.save_history_data_to_cache(ts_code, new_data)
             
-            # 3. 尝试从缓存读取完整满足 limit 的数据
-            cached_df = db_manager.get_history_data_from_cache(ts_code, end_date, limit)
+            # 3. 通过库内最老记录判别是否已经涵括了该股自上市以来的完整生命周期（解决停牌股漏判）
+            force_return = False
+            earliest_date = db_manager.get_earliest_cached_date(ts_code)
+            if earliest_date:
+                basic_info = get_stock_basic_info(ts_code)
+                if not basic_info.empty and 'list_date' in basic_info.columns:
+                    list_date_str = basic_info['list_date'].iloc[0]
+                    if pd.notna(list_date_str):
+                        earliest_dt = datetime.strptime(str(earliest_date), '%Y%m%d')
+                        list_dt = datetime.strptime(str(list_date_str), '%Y%m%d')
+                        # 如果数据库里的最老记录距离上市日不到 30 天，说明已经从创世开始缓存，无论笔数如何均强制放行
+                        if (earliest_dt - list_dt).days <= 30:
+                            force_return = True
+
+            # 4. 尝试从缓存读取数据（如果是次新股则允许部分返回）
+            cached_df = db_manager.get_history_data_from_cache(ts_code, end_date, limit, force_return=force_return)
             
             if cached_df is not None:
                 return cached_df
             else:
-                # 缓存数据量不足 limit 条 (例如新股，或者之前只存了几天)
+                # 缓存数据量不足 limit 条，且并非上市时间导致 (例如之前只存了几天)
                 # 这时我们需要获取更早的数据
                 # 简单策略：如果缓存不够，直接从API获取完整的 limit 条数据并覆盖/补充
                 logger.info(f"{ts_code} 缓存数据量不足 {limit} 条，从API重新获取完整历史")
@@ -127,6 +141,25 @@ def get_latest_trade_date():
             logger.error("最近60天无交易日，请检查数据源")
             return None
 
+def get_index_20d_change(ts_code='399300.SZ'):
+    """
+    获取宽基指数近20个交易日的涨跌幅
+    """
+    try:
+        from services.tushare_service import pro
+        end_date = datetime.now().strftime('%Y%m%d')
+        start_date = (datetime.now() - timedelta(days=60)).strftime('%Y%m%d')
+        df = pro.index_daily(ts_code=ts_code, start_date=start_date, end_date=end_date)
+        if df is not None and len(df) >= 20:
+            current_close = float(df.iloc[0]['close'])
+            past_close = float(df.iloc[19]['close'])
+            pct_chg = (current_close - past_close) / past_close
+            return pct_chg
+        return None
+    except Exception as e:
+        logger.error(f"Failed to get {ts_code} 20d index change: {e}")
+        return None
+
 def get_daily_basic_data(trade_date):
     """
     获取指定交易日的基本面数据
@@ -173,7 +206,17 @@ def get_stock_basic_info(ts_code):
     获取股票基本信息
     """
     try:
-        basic_info = pro.stock_basic(ts_code=ts_code)
+        from database import db_manager
+        fetch_date = datetime.now().strftime('%Y%m%d')
+        cached_df = db_manager.get_tushare_cache('stock_basic', ts_code, fetch_date)
+        if cached_df is not None:
+            return cached_df
+            
+        basic_info = pro.stock_basic(ts_code=ts_code, fields='ts_code,symbol,name,area,industry,list_date,list_status')
+        
+        if not basic_info.empty:
+            db_manager.set_tushare_cache('stock_basic', ts_code, fetch_date, basic_info)
+            
         return basic_info
     except Exception as e:
         logger.debug(f"获取{ts_code}基本信息时出错: {e}")
@@ -185,7 +228,18 @@ def get_fina_indicator(ts_code, start_date=None):
     获取财务指标数据
     """
     try:
+        from database import db_manager
+        fetch_date = datetime.now().strftime('%Y%m%d')
+        cache_key = f"{ts_code}_{start_date}" if start_date else ts_code
+        cached_df = db_manager.get_tushare_cache('fina_indicator', cache_key, fetch_date)
+        if cached_df is not None:
+            return cached_df
+            
         fina_df = pro.fina_indicator(ts_code=ts_code, start_date=start_date)
+        
+        if not fina_df.empty:
+            db_manager.set_tushare_cache('fina_indicator', cache_key, fetch_date, fina_df)
+            
         return fina_df
     except Exception as e:
         logger.debug(f"获取{ts_code}的财务指标数据时出错: {e}")
@@ -204,8 +258,19 @@ def get_cashflow(ts_code, start_date=None):
         DataFrame: 包含现金流量表数据，主要关注 n_cashflow_act (经营活动产生的现金流量净额)
     """
     try:
+        from database import db_manager
+        fetch_date = datetime.now().strftime('%Y%m%d')
+        cache_key = f"{ts_code}_{start_date}" if start_date else ts_code
+        cached_df = db_manager.get_tushare_cache('cashflow', cache_key, fetch_date)
+        if cached_df is not None:
+            return cached_df
+            
         cashflow_df = pro.cashflow(ts_code=ts_code, start_date=start_date, 
                                     fields='ts_code,ann_date,end_date,n_cashflow_act')
+                                    
+        if not cashflow_df.empty:
+            db_manager.set_tushare_cache('cashflow', cache_key, fetch_date, cashflow_df)
+            
         return cashflow_df
     except Exception as e:
         logger.debug(f"获取{ts_code}的现金流量表数据时出错: {e}")

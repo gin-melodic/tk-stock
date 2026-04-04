@@ -94,7 +94,7 @@ def main():
     args = parser.parse_args()
 
     # 使用核心业务逻辑执行股票筛选
-    status, result_df = core_logic.run_stock_selection(30, 40, 40, 20, min_turnover_30d=args.min_turnover)
+    status, result_df = core_logic.run_stock_selection(30, 40, 40, 20)
     
     if result_df is not None and not result_df.empty:
         print(status)

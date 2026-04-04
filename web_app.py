@@ -13,6 +13,22 @@ from database import db_manager
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+# ==============================================================================
+# 动态初始化 UI 缺省值
+# ==============================================================================
+from services import tushare_service
+csi_change = tushare_service.get_index_20d_change('399300.SZ')
+if csi_change is None:
+    default_ma20_multiplier = core_logic.MA20_MULTIPLIER_NEUTRAL
+elif csi_change < -0.05:
+    default_ma20_multiplier = core_logic.MA20_MULTIPLIER_BEAR
+elif csi_change < 0.0:
+    default_ma20_multiplier = core_logic.MA20_MULTIPLIER_NEUTRAL
+else:
+    default_ma20_multiplier = core_logic.MA20_MULTIPLIER_BULL
+
+logger.info(f"UI 初始化：CSI300 20d={csi_change}, 默认MA20乘数={default_ma20_multiplier}")
+
 
 # ════════════════════════════════════════════════════════════════════════════
 # 实时行情：使用 akshare（东方财富数据源，免费）
@@ -129,7 +145,7 @@ def get_realtime_quotes_ak(ts_codes: list[str]) -> pd.DataFrame:
 # 胜率分析：复用 win_rate.py 中的核心函数
 # ════════════════════════════════════════════════════════════════════════════
 
-from win_rate import fetch_qfq_daily, prep_asc, calc_winrate_10d, enrich_risk_features
+from win_rate import fetch_qfq_daily, prep_asc, calc_winrate_10d, enrich_risk_features, compute_analysis_scores
 
 
 def run_winrate_analysis(candidates_df: pd.DataFrame, years: int = 3, horizon: int = 10,
@@ -249,18 +265,28 @@ def run_winrate_analysis(candidates_df: pd.DataFrame, years: int = 3, horizon: i
             logger.info(f"{ts_code}({name}): 行数不足 ({len(cut)} < {MIN_ROWS})，跳过")
             continue
 
-        win_rate, samples, avg_fwd_ret, std_fwd_ret = calc_winrate_10d(cut, horizon=horizon)
+        win_rate, samples, avg_fwd_ret, std_fwd_ret, ind_samples, ci_low, ci_high = calc_winrate_10d(cut, horizon=horizon)
         feat = enrich_risk_features(cut)
         
         # 将胜率结果更新到当日缓存
         db_manager.update_win_rate_to_db(ts_code, win_rate, samples)
         
-        logger.info(f"{ts_code}({name}): 有效样本 {samples} 个, 10日胜率: {win_rate:.2%}")
+        logger.info(f"{ts_code}({name}): 独立样本 {ind_samples} 个, 10日胜率: {win_rate:.2%}")
+
+        industry_val = "未知"
+        if candidates_df is not None and 'Industry' in candidates_df.columns and '代码' in candidates_df.columns:
+            stock_code = ts_code.split('.')[0]
+            matches = candidates_df[candidates_df['代码'].astype(str) == stock_code]
+            if not matches.empty:
+                industry_val = matches.iloc[0]['Industry']
 
         rows_out.append({
             "股票代码": ts_code,
             "股票名称": name,
+            "Industry": industry_val,
             "10日胜率": win_rate,
+            "独立样本数": ind_samples,
+            "95% CI": f"[{ci_low:.4f}, {ci_high:.4f}]",
             "样本数": samples,
             "平均收益": avg_fwd_ret,
             "收益标准差": std_fwd_ret,
@@ -287,7 +313,12 @@ def run_winrate_analysis(candidates_df: pd.DataFrame, years: int = 3, horizon: i
     top3_info = ", ".join(
         f"{r['股票名称']}({r['股票代码']})" for _, r in out.head(3).iterrows()
     )
-    status = f"✅ 分析完成！共 {len(out)} 只股票 | Top3: {top3_info}"
+    
+    warning_low_power = ""
+    if (out['独立样本数'] < 30).any():
+        warning_low_power = " | ⚠️ Low statistical power — interpret with caution"
+        
+    status = f"✅ 分析完成！共 {len(out)} 只股票 | Top3: {top3_info}{warning_low_power}"
     return status, out
 
 
@@ -360,19 +391,6 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
         
     last_close = k_data['close'].iloc[-1]
     
-    sim_dates = []
-    sim_opens = []
-    sim_highs = []
-    sim_lows = []
-    sim_closes = []
-    sim_vols = []
-    
-    current_price = last_close
-    current_date = last_date
-    avg_volume = k_data['vol'].mean() if 'vol' in k_data.columns else 10000
-
-    np.random.seed(int(hashlib.md5(ts_code.encode()).hexdigest(), 16) % (2**32))
-
     # 根据股票代码判断涨跌停幅度限制
     limit_pct = 0.10
     pure_code = ts_code.split('.')[0]
@@ -380,6 +398,8 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
         limit_pct = 0.20
     elif 'BJ' in ts_code or ts_code.startswith('8') or ts_code.startswith('4') or ts_code.startswith('9'):
         limit_pct = 0.30
+
+    np.random.seed(int(hashlib.md5(ts_code.encode()).hexdigest(), 16) % (2**32))
 
     # 为了让最终 30 天累计收益正好等于预期 (drift * 30)，并保持每天的连续性
     # 我们可以先生成 30 天的随机收益率，然后将它们的和强制平移到目标收益。
@@ -389,32 +409,18 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
     # 这里将输入的标准差作适当衰减，避免日内波动过于夸张 (真实市场大部分时间波动较小)
     adjusted_volatility = min(volatility, limit_pct * 0.5)
     
-    raw_returns = np.random.normal(0, adjusted_volatility, 30)
-    # 对原始收益进行平移修正，使得其累加和恰好等于期望总收益
-    daily_returns = raw_returns - (np.sum(raw_returns) / 30.0) + drift
-
-    for i in range(30):
+    paths = 100
+    days = 30
+    sim_closes_matrix = np.zeros((paths, days))
+    
+    sim_dates = []
+    current_date = last_date
+    for d in range(days):
         current_date += timedelta(days=1)
         while current_date.weekday() >= 5:
             current_date += timedelta(days=1)
-            
         sim_dates.append(current_date.strftime('%Y%m%d'))
         
-        # 严格控制每日涨跌幅不超过限制
-        daily_ret = np.clip(daily_returns[i], -limit_pct, limit_pct)
-        sim_close = current_price * (1 + daily_ret)
-        
-        # 定义当天的极限价格区间
-        max_px_limit = current_price * (1 + limit_pct)
-        min_px_limit = current_price * (1 - limit_pct)
-        
-        # 开盘价随机跳空，紧贴昨收，跳空幅度被严格限制在 ±涨跌停 内的极小概率
-        gap_noise = np.clip(np.random.normal(0, adjusted_volatility * 0.2), -limit_pct, limit_pct)
-        sim_open = np.clip(current_price * (1 + gap_noise), min_px_limit, max_px_limit)
-        
-        # 确保基础逻辑
-        base_high = max(sim_open, sim_close)
-        base_low = min(sim_open, sim_close)
         
         # 最高最低价在实体基础上加入影线扰动，且不得超过当天的涨跌停板
         intra_vol = adjusted_volatility * 0.5
@@ -557,38 +563,52 @@ with gr.Blocks(
         with gr.Row():
             with gr.Column(scale=1):
                 mv_slider = gr.Slider(5, 80, value=20, step=1, label="市值分位数 (%)")
-                pe_slider = gr.Slider(5, 80, value=25, step=1, label="PE 分位数 (%)")
+                pe_slider = gr.Slider(5, 80, value=25, step=1, label="估值分位数 (PE*PB) (%)")
             with gr.Column(scale=1):
-                pb_slider = gr.Slider(5, 80, value=25, step=1, label="PB 分位数 (%)")
-                pct_slider = gr.Slider(5, 80, value=20, step=1, label="30日涨跌幅分位数 (%)")
+                pb_slider = gr.Slider(5, 80, value=25, step=1, label="质量分位数 (ROE) (%)")
+                pct_slider = gr.Slider(5, 80, value=20, step=1, label="90日动量分位数 (%)")
+                ma20_override_slider = gr.Slider(0.85, 1.00, value=default_ma20_multiplier, step=0.01, label="MA20入场阈值系数 (0.85=宽松/1.00=严格右侧)")
             with gr.Column(scale=1):
                 btn_screen = gr.Button("🚀 开始筛选", variant="primary", size="lg")
                 btn_clear_cache = gr.Button("🧹 清除当日结果", variant="secondary")
                 gr.Markdown("💡 *换手率筛选：自动取前50%（按中位数过滤）*")
 
         screen_status = gr.Textbox(label="状态", interactive=False, elem_classes="status-box")
+        screen_warning = gr.Markdown(visible=False)
         screen_table = gr.Dataframe(label="筛选结果", interactive=False, wrap=True)
         btn_monitor = gr.Button("📡 加入监控列表（供实时行情 / 胜率分析使用）", variant="secondary")
         monitor_msg = gr.Textbox(label="", interactive=False, visible=False)
 
-        def do_screen(mv, pe, pb, pct):
-            status, df = core_logic.run_stock_selection(mv, pe, pb, pct)
-            return status, df if df is not None else pd.DataFrame(), df
+        def do_screen(mv, pe, pb, pct, ma20_override):
+            status, df = core_logic.run_stock_selection(mv, pe, pb, pct, ma20_override)
+            if isinstance(status, dict) and status.get("type") == "bottleneck_warning":
+                warning_msg = status.get("warning_msg", "")
+                if not warning_msg:
+                    warning_msg = (
+                        f"⚠️ 筛选结果不足 {core_logic.MIN_OUTPUT_CANDIDATES} 只（当前: {status['final_count']} 只）。\n\n"
+                        f"最大收缩发生在阶段：{status['bottleneck_stage_name']}（排除了 {status['bottleneck_excluded']} 只）。\n\n"
+                        f"建议：{status['suggested_relaxation_action']}"
+                    )
+                
+                # Removing gr.Warning() to prevent Unhandled Promise Rejections halting the outputs delivery
+                return "⚠️ 筛选结果极少，触发预警机制", gr.update(value=warning_msg, visible=True), df if df is not None else pd.DataFrame(), df
+            else:
+                return status, gr.update(visible=False), df if df is not None else pd.DataFrame(), df
 
         btn_screen.click(
             fn=do_screen,
-            inputs=[mv_slider, pe_slider, pb_slider, pct_slider],
-            outputs=[screen_status, screen_table, screening_result],
+            inputs=[mv_slider, pe_slider, pb_slider, pct_slider, ma20_override_slider],
+            outputs=[screen_status, screen_warning, screen_table, screening_result],
         )
 
         def do_clear_cache():
             ok, msg = db_manager.clear_filtered_cache()
-            return msg, pd.DataFrame(), None
+            return msg, gr.update(visible=False), pd.DataFrame(), None
 
         btn_clear_cache.click(
             fn=do_clear_cache,
             inputs=[],
-            outputs=[screen_status, screen_table, screening_result],
+            outputs=[screen_status, screen_warning, screen_table, screening_result],
         )
 
         def add_to_monitor(result_df):
@@ -673,7 +693,8 @@ with gr.Blocks(
         gr.Markdown(
             "### 10 交易日胜率分析\n"
             "基于监控列表中的候选股票，拉取近 N 年前复权日线数据，\n"
-            "计算每只股票在共同区间内「未来 10 个交易日收益 > 0」的概率。"
+            "计算每只股票在共同区间内「未来 10 个交易日收益 > 0」的概率。\n\n"
+            "⚠️ **Survivorship Bias Notice**: Win rates are calculated on currently active stocks that pass today's filters. Companies that were delisted, ST-flagged, or suffered fundamental deterioration during the backtest period are excluded. Reported win rates are likely overstated. Use for relative comparison only, not as absolute probability estimates."
         )
         with gr.Row():
             wr_years = gr.Slider(1, 5, value=3, step=1, label="回溯年数")
@@ -682,58 +703,66 @@ with gr.Blocks(
 
         wr_status = gr.Textbox(label="状态", interactive=False, elem_classes="status-box")
         wr_table = gr.Dataframe(label="胜率分析结果（按胜率降序）", interactive=False, wrap=True)
+        wr_sector_warning = gr.Markdown(visible=False)
 
         def do_winrate(monitor_df, years, horizon, progress=gr.Progress(track_tqdm=True)):
             if monitor_df is None or (isinstance(monitor_df, pd.DataFrame) and monitor_df.empty):
-                return "⚠️ 没有候选股票，请先在「股票筛选」Tab 执行筛选并加入监控列表", pd.DataFrame(), gr.update(choices=[])
+                return "⚠️ 没有候选股票，请先在「股票筛选」Tab 执行筛选并加入监控列表", pd.DataFrame(), gr.update(choices=[]), gr.update(visible=False)
             status, df = run_winrate_analysis(monitor_df, int(years), int(horizon), progress=progress)
             
             choices = []
+            sector_warning_text = ""
+            visible = False
+            
             if df is not None and not df.empty:
                 for _, r in df.iterrows():
                     choices.append(f"{r['股票名称']} ({r['股票代码']})")
                     
-            return status, df if df is not None else pd.DataFrame(), gr.update(choices=choices)
+                if 'Industry' in df.columns:
+                    counts = df['Industry'].astype(str).value_counts()
+                    pcts = counts / len(df) * 100
+                    if not pcts.empty:
+                        top_sector = pcts.idxmax()
+                        top_pct = pcts.max()
+                        sector_warning_text = f"**行业集中度概览：**\n" + ", ".join([f"{k}({v})" for k,v in counts.items()])
+                        if top_pct > 30:
+                            sector_warning_text += f"\n\n**⚠️ 行业集中度警告：** {top_sector} 占候选股票 {top_pct:.1f}%，建议人工核查是否接受该集中度风险。"
+                        visible = True
+                    
+            return status, df if df is not None else pd.DataFrame(), gr.update(choices=choices), gr.update(value=sector_warning_text, visible=visible)
 
         # The click event binding is moved to the end of the script to avoid NameError on kline_input
 
-        with gr.Accordion("🤖 AI 深度分析 (调用本地 Ollama)", open=False):
+        with gr.Accordion("🤖 AI 深度分析 (调用本地 LM Studio)", open=False):
             btn_ai_analysis = gr.Button("🧠 开始 AI 分析", variant="primary")
-            ai_prompt_text = gr.Textbox(label="发送给 AI 的 Prompt (英文)", lines=6, interactive=False)
-            ai_response_md = gr.Markdown(label="AI 分析结果")
-            btn_copy_ai = gr.Button("📋 复制全文", size="sm")
+            ai_prompt_text = gr.Textbox(label="发送给 AI 的 Prompt (英文)", lines=6, interactive=False, visible=False)
+            ai_response_stage1_md = gr.Markdown(label="🔍 阶段一：基本面独立评估")
+            ai_response_stage2_md = gr.Markdown(label="📊 阶段二：统计验证与综合排名")
+            btn_copy_ai = gr.Button("📋 一键复制", size="sm")
             
             # 使用浏览器原生剪贴板 API 复制内容
             btn_copy_ai.click(
                 fn=None,
-                inputs=[ai_response_md],
-                js="(text) => { navigator.clipboard.writeText(text); }"
+                inputs=[ai_response_stage1_md, ai_response_stage2_md],
+                js="(text1, text2) => { navigator.clipboard.writeText((text1 || '') + '\\n\\n---\\n\\n' + (text2 || '')); }"
             )
 
         def do_ai_analysis(df, monitor_df, progress=gr.Progress()):
             progress(0, desc="准备分析数据...")
             if df is None or (isinstance(df, pd.DataFrame) and df.empty):
-                yield "⚠️ No data to analyze. Please run win rate analysis first.", "⚠️ 没有数据可分析，请先计算胜率。"
+                yield "⚠️ No data to analyze.", "⚠️ 没有数据可分析，请先计算胜率。", ""
                 return
-            
+                
             import os
             import json
             import requests
             from dotenv import load_dotenv
             
             load_dotenv()
-            ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip('/')
-            model_name = os.getenv("OLLAMA_MODEL", "huihui_ai/qwen3-abliterated:30b-a3b-thinking-2507-q4_K_M")
-            
-            progress(0.2, desc="生成分析提示词 (Prompt)...")
-            prompt = (
-                "You are an expert quantitative stock analyst. "
-                "Review the following candidates based on their 10-day win rate analysis metrics as well as their technical/fundamental data, "
-                "and provide a detailed analysis and ranking for the best buy opportunities.\n\n"
-                "Candidates Data:\n"
-            )
-            
-            # Map monitor_df technicals by ts_code
+            lm_studio_url = os.getenv("LM_STUDIO_BASE_URL", "http://localhost:1234").rstrip('/')
+            model_name = os.getenv("LM_STUDIO_MODEL", "")
+                
+            # Combine data from wr_table and monitoring_stocks
             tech_data = {}
             if monitor_df is not None and not monitor_df.empty:
                 for _, row in monitor_df.iterrows():
@@ -748,101 +777,351 @@ with gr.Blocks(
                         
                     if ts_code:
                         tech_data[ts_code] = row
-            
-            total_stocks = len(df)
+
+            records = []
             for i, row in df.iterrows():
                 code = row.get('股票代码')
-                prompt += f"- Stock: {row.get('股票名称')} ({code})\n"
-                prompt += f"  10-day Win Rate: {row.get('10日胜率')}\n"
-                prompt += f"  Samples: {row.get('样本数')}\n"
-                prompt += f"  Avg Return: {row.get('平均收益')}\n"
-                prompt += f"  Return StdDev: {row.get('收益标准差')}\n"
-                prompt += f"  Last Close: {row.get('最新收盘价')}\n"
-                prompt += f"  Dist to 250d High: {row.get('距250日高点')}\n"
-                prompt += f"  MA20/MA60: {row.get('MA20')}/{row.get('MA60')} (MA20>MA60: {row.get('MA20>MA60')})\n"
-                prompt += f"  Close>MA60: {row.get('收盘>MA60')}\n"
-                prompt += f"  60d Max Drawdown: {row.get('60日最大回撤')}\n"
+                name = row.get('股票名称')
                 
-                # Append technical and fundamental data if exists
+                win_rate_val = pd.to_numeric(str(row.get('10日胜率')).replace('%', '').replace('N/A', 'NaN'), errors='coerce')
+                avg_ret_val = pd.to_numeric(str(row.get('平均收益')).replace('%', '').replace('N/A', 'NaN'), errors='coerce')
+                std_dev_val = pd.to_numeric(str(row.get('收益标准差')).replace('%', '').replace('N/A', 'NaN'), errors='coerce')
+                max_dd_val = pd.to_numeric(str(row.get('60日最大回撤')).replace('%', '').replace('N/A', 'NaN'), errors='coerce')
+                sample_count_val = pd.to_numeric(str(row.get('样本数')).replace(',', ''), errors='coerce')
+                
+                rec = {
+                    'ts_code': code,
+                    'name': name,
+                    'win_rate': win_rate_val,
+                    'avg_return': avg_ret_val,
+                    'std_dev': std_dev_val,
+                    'max_drawdown_60d': max_dd_val,
+                    'sample_count': sample_count_val,
+                }
+                
                 if code in tech_data:
                     m_row = tech_data[code]
-                    pe = m_row.get('市盈率', 'N/A')
-                    pb = m_row.get('市净率', 'N/A')
+                    rec['pe'] = m_row.get('市盈率', 'N/A')
+                    rec['pb'] = m_row.get('市净率', 'N/A')
+                    
                     mv = m_row.get('总市值', 'N/A')
                     if mv != 'N/A' and pd.notna(mv):
                         try:
-                            # 转换为亿
-                            mv = f"{float(mv)/10000:.2f}亿" 
+                            rec['total_mv'] = f"{float(mv)/10000:.2f}亿" 
                         except:
-                            pass
-                    pct_30d = m_row.get('30日涨跌幅', 'N/A')
-                    roe = m_row.get('平均ROE', 'N/A')
-                    turnover = m_row.get('30日换手率', 'N/A')
-                    # Include missing financial data
-                    cash_flow = m_row.get('正现金流', 'N/A')
-                    debt = m_row.get('负债比率', 'N/A')
+                            rec['total_mv'] = mv
+                    else:
+                        rec['total_mv'] = 'N/A'
+                        
+                    rec['pct_chg_30d'] = m_row.get('30日涨跌幅', 'N/A')
+                    rec['avg_roe'] = m_row.get('平均ROE', 'N/A')
+                    rec['turnover_30d'] = pd.to_numeric(m_row.get('30日换手率', 'NaN'), errors='coerce')
+                    rec['positive_cash_flow'] = m_row.get('正现金流', 'N/A')
+                    rec['debt_ratio'] = m_row.get('负债比率', 'N/A')
+                    rec['industry'] = m_row.get('Industry', 'Unknown')
+                    rec['netprofit_yoy_t0'] = pd.to_numeric(m_row.get('netprofit_yoy_t0', 'NaN'), errors='coerce')
+                    rec['netprofit_yoy_t1'] = pd.to_numeric(m_row.get('netprofit_yoy_t1', 'NaN'), errors='coerce')
                     
-                    prompt += f"  PE: {pe}, PB: {pb}, Market Cap: {mv}\n"
-                    prompt += f"  30d Pct Change: {pct_30d}%, Avg ROE: {roe}%\n"
-                    prompt += f"  Positive Cash Flow: {cash_flow}, Debt Ratio: {debt}%\n"
-                    prompt += f"  30d Turnover Rate: {turnover}%\n"
+                    rec['ma20'] = row.get('MA20', 'N/A')
+                    rec['ma60'] = row.get('MA60', 'N/A')
+                    rec['ma20_above_ma60'] = row.get('MA20>MA60', 'N/A')
+                    rec['close_above_ma60'] = row.get('收盘>MA60', 'N/A')
+                    rec['dist_to_250d_high'] = row.get('距250日高点', 'N/A')
                     
-                prompt += "\n"
+                records.append(rec)
                 
-            prompt += "Please provide a comprehensive synthesis, identifying the top candidates based on favorable win rates, lower drawdowns, and good trends. Please use Chinese format for the response."
+            candidates_df = pd.DataFrame(records)
             
-            progress(0.4, desc="连接本地 Ollama 模型...")
-            yield prompt, "⏳ 正在唤起大模型，准备分析 (如果模型较大，此步可能需要较长时间)..."
+            # 1. pre-compute scores
+            scored_df = compute_analysis_scores(candidates_df)
             
+            # Print composite scores to console for verification
+            logger.info("============== Stage 1 & 2 Python Pre-Calculation ==============")
+            for idx, r in scored_df.iterrows():
+                logger.info(f"[{r['name']}] Composite: {r['composite_score']} | Win Rate: {r['win_rate']}")
+
+            # 2. split to ranked and excluded
+            mask_excluded = (
+                scored_df['excluded_negative_return'] |
+                scored_df['excluded_low_winrate'] |
+                (scored_df['data_complete'] == False)
+            )
+            
+            excluded_df = scored_df[mask_excluded].copy()
+            ranked_df = scored_df[~mask_excluded].copy()
+            
+            if ranked_df.empty:
+                logger.info("Pre-filter cleared all stocks. Bypassing filter to provide AI with context.")
+                ranked_df = scored_df.copy()
+                excluded_df = pd.DataFrame()
+            
+            def get_reason(r):
+                if not r['data_complete']: return "Missing Data"
+                if r['excluded_negative_return']: return "Negative Avg Return"
+                if r['excluded_low_winrate']: return "Low Win Rate (< 50%)"
+                return "Unknown"
+            
+            if not excluded_df.empty:
+                excluded_df['exclusion_reason'] = excluded_df.apply(get_reason, axis=1)
+                
+            ranked_df['final_rank'] = range(1, len(ranked_df) + 1)
+            
+            progress(0.1, desc="生成阶段一分析提示词 (Prompt)...")
+            
+            stage1_prompt = (
+                "请使用中文输出所有分析内容、排名解释、风险提示和结论。\n"
+                "所有章节标题、表格内容、解释性文字均须为中文。\n"
+                "数字、股票代码、指标名称（如PE、PB、ROE、MA20、CI）保持原格式不翻译。\n\n"
+                "You are an expert quantitative stock analyst performing a blind fundamental\n"
+                "and technical review. You have NOT been given any historical win rate,\n"
+                "return statistics, or composite scores. Do not estimate or invent any\n"
+                "numerical values that are not explicitly provided in the data below.\n"
+                "If a data field is missing for a stock, state \"data unavailable\" — do not estimate.\n\n"
+                "Pre-screening has already been applied in Python. The excluded stocks list\n"
+                "is provided for reference only — do not re-evaluate them.\n\n"
+                "--- SCORING CRITERIA (qualitative assessment only, no arithmetic) ---\n"
+                "- Earnings quality (30%): ROE trend, profit growth direction (yoy signs),\n"
+                "  cash flow. If netprofit_yoy is N/A, state \"growth data unavailable\" and\n"
+                "  reduce confidence for this dimension.\n"
+                "- Valuation (25%): PE, PB relative to typical ranges for the industry.\n"
+                "- Technical positioning (25%): MA trend direction (MA20 vs MA60),\n"
+                "  distance to 250d high, recent drawdown severity.\n"
+                "- Financial safety (20%): Debt ratio, cash flow sustainability.\n\n"
+                "--- OUTPUT FORMAT ---\n"
+                "For each ranked stock output exactly:\n"
+                "- Stage 1 Rank: [number]\n"
+                "- Qualitative Score: [High / Medium-High / Medium / Medium-Low / Low]\n"
+                "- Earnings Quality: [assessment, 1 sentence]\n"
+                "- Valuation: [assessment, 1 sentence]\n"
+                "- Technical: [assessment, 1 sentence]\n"
+                "- Financial Safety: [assessment, 1 sentence]\n"
+                "- Key Risks: [bullet list, max 2 items]\n"
+                "- Data Gaps: [list any fields marked unavailable]\n\n"
+                "Do not use absolute language such as '必然', '一定', '保证'.\n"
+                "Do not perform arithmetic. Do not estimate missing values.\n"
+                "This is Stage 1 of 2.\n\n"
+                "Ranked Candidates Data:\n"
+            )
+            
+            STAGE1_EXCLUDED_FIELDS = ['win_rate', 'independent_samples', 'ci_low', 'ci_high', 'avg_return', 'std_dev']
+            first_stock = True
+            
+            for i, row in ranked_df.iterrows():
+                stage1_data_block = {k: v for k, v in row.to_dict().items() if k not in STAGE1_EXCLUDED_FIELDS}
+                if first_stock:
+                    logger.info(f"Stage 1 data block sample (first stock): {stage1_data_block}")
+                    first_stock = False
+                    
+                stage1_prompt += f"- Stock: {row.get('name')} ({row.get('ts_code')})\n"
+                stage1_prompt += f"  Industry: {row.get('industry', 'N/A')}\n"
+                stage1_prompt += f"  PE: {row.get('pe', 'N/A')}, PB: {row.get('pb', 'N/A')}, Market Cap: {row.get('total_mv', 'N/A')}\n"
+                stage1_prompt += f"  Avg ROE: {row.get('avg_roe', 'N/A')}%\n"
+                stage1_prompt += f"  netprofit_yoy_t0: {row.get('netprofit_yoy_t0', 'N/A')}, netprofit_yoy_t1: {row.get('netprofit_yoy_t1', 'N/A')}\n"
+                stage1_prompt += f"  Debt Ratio: {row.get('debt_ratio', 'N/A')}%, Positive Cash Flow: {row.get('positive_cash_flow', 'N/A')}\n"
+                stage1_prompt += f"  MA20: {row.get('ma20', 'N/A')}, MA60: {row.get('ma60', 'N/A')} (MA20>MA60: {row.get('ma20_above_ma60', 'N/A')})\n"
+                stage1_prompt += f"  Close>MA60: {row.get('close_above_ma60', 'N/A')}\n"
+                stage1_prompt += f"  Dist to 250d High: {row.get('dist_to_250d_high', 'N/A')}\n"
+                stage1_prompt += f"  60d Max Drawdown: {row.get('max_drawdown_60d', 'N/A')}\n"
+                stage1_prompt += f"  30d Pct Change: {row.get('pct_chg_30d', 'N/A')}%\n"
+                stage1_prompt += f"  30d Turnover Rate: {row.get('turnover_30d', 'N/A')}%\n"
+                stage1_prompt += f"  High Speculation Flag: {row.get('flag_high_speculation', False)}\n"
+                stage1_prompt += f"  Value Trap Flag: {row.get('flag_value_trap', False)}\n\n"
+                
+            if not excluded_df.empty:
+                stage1_prompt += "Excluded Stocks (For Reference Only):\n"
+                for i, row in excluded_df.iterrows():
+                    stage1_prompt += f"- {row.get('name')}: {row.get('exclusion_reason', 'Unknown')}\n"
+            
+            stage1_prompt += "\n"
+                
+            progress(0.2, desc="连接本地 LM Studio 模型 (阶段一)...")
+            yield stage1_prompt, "⏳ 正在唤起大模型，进行基本面独立评估...", ""
+            
+            stage1_analysis = ""
+            display_text1 = ""
             try:
-                progress(0.5, desc="等待模型推理响应...")
+                progress(0.3, desc="等待模型推理响应 (阶段一)...")
                 with requests.post(
-                    f"{ollama_url}/api/generate",
+                    f"{lm_studio_url}/v1/chat/completions",
                     json={
                         "model": model_name,
-                        "prompt": prompt,
+                        "messages": [{"role": "user", "content": stage1_prompt}],
                         "stream": True,
-                        "options": {"temperature": 0.3}
+                        "temperature": 0.3
                     },
                     stream=True,
                     timeout=120
                 ) as r:
                     if not r.ok:
                         error_text = r.text
-                        logger.error(f"Ollama returns error: {r.status_code} - {error_text}")
-                        yield prompt, f"❌ Ollama 报错 (状态码 {r.status_code}): {error_text}"
+                        logger.error(f"LM Studio returns error (Stage 1): {r.status_code} - {error_text}")
+                        yield stage1_prompt, f"❌ LM Studio 报错 (状态码 {r.status_code}): {error_text}", ""
                         return
                         
-                    full_response = ""
                     for line in r.iter_lines():
                         if line:
-                            data = json.loads(line)
-                            chunk = data.get("response", "")
-                            full_response += chunk
-                            
-                            # 建立流式获取时的进度说明
-                            progress(0.8, desc="解析模型输出结果中...")
-                            
-                            # 将 <think> 标签替换为 Markdown 组件可见的格式
-                            display_text = full_response
-                            if "<think>" in display_text:
-                                display_text = display_text.replace("<think>", "```text\n💭 思考过程:\n")
-                                if "</think>" in display_text:
-                                    display_text = display_text.replace("</think>", "\n```\n\n---\n\n**🤖 分析结果:**\n")
+                            line_str = line.decode('utf-8') if isinstance(line, bytes) else line
+                            if line_str.startswith('data: '):
+                                line_str = line_str[6:]
+                            if line_str.strip() == '[DONE]':
+                                break
+                            try:
+                                data = json.loads(line_str)
+                                delta = data.get('choices', [{}])[0].get('delta', {})
+                                content = delta.get('content', '')
+                                if content:
+                                    stage1_analysis += content
+                            except json.JSONDecodeError:
+                                continue
+                            display_text1 = stage1_analysis
+                            if "<think>" in display_text1:
+                                display_text1 = display_text1.replace("<think>", "```text\n💭 思考过程:\n")
+                                if "</think>" in display_text1:
+                                    display_text1 = display_text1.replace("</think>", "\n```\n\n---\n\n**🤖 阶段一基本面分析:**\n")
                                 else:
-                                    display_text += "\n```"
-                            
-                            yield prompt, display_text
-                            
-                progress(1.0, desc="✅ AI 分析完成！")
+                                    display_text1 += "\n```"
+                            yield stage1_prompt, display_text1, ""
             except Exception as e:
-                logger.error(f"Ollama API Error: {e}", exc_info=True)
-                yield prompt, f"❌ Error connecting to Ollama: {str(e)}\n\nMake sure Ollama is running at `{ollama_url}` and the model `{model_name}` is pulled."
+                logger.error(f"LM Studio API Error (Stage 1): {e}", exc_info=True)
+                yield stage1_prompt, f"❌ Error connecting to LM Studio: {str(e)}", ""
+                return
+                
+            # --- STAGE 2 ---
+            progress(0.6, desc="生成阶段二分析提示词 (Prompt)...")
+            stage2_prompt = (
+                "请使用中文输出所有分析内容、排名解释、风险提示和结论。\n"
+                "所有章节标题、表格内容、解释性文字均须为中文。\n"
+                "数字、股票代码、指标名称（如PE、PB、ROE、MA20、CI）保持原格式不翻译。\n\n"
+                "You are an expert quantitative stock analyst performing a statistical\n"
+                "reconciliation. All composite scores and confidence intervals below have\n"
+                "been pre-computed in Python. Do not recalculate them. Do not modify the\n"
+                "ranking order — it is fixed by the composite score.\n\n"
+                "⚠️ Survivorship Bias Notice: Win rates are calculated on currently active\n"
+                "stocks that pass today's filters. Companies that were delisted, ST-flagged,\n"
+                "or suffered fundamental deterioration during the backtest period are excluded.\n"
+                "Reported win rates are likely overstated. Use for relative comparison only.\n\n"
+                "Your tasks:\n"
+                "1. For each ranked stock, provide a 2-sentence interpretation of WHY it\n"
+                "   scored as it did, referencing the specific component values.\n"
+                "2. Identify conflicts: where Stage 1 fundamental rank differs from the\n"
+                "   Python composite rank by 2 or more positions.\n"
+                "   For each conflict:\n"
+                "   - State the direction of the discrepancy\n"
+                "   - Provide one hypothesis for the divergence\n"
+                "   - State which signal (fundamental or statistical) you consider more\n"
+                "     reliable for a 10-day holding period, and why\n"
+                "3. If low_stat_power = True for any stock, explicitly state the CI width\n"
+                "   and note that the win rate estimate is unreliable.\n"
+                "4. Do not re-rank. Do not recalculate. Do not estimate missing values.\n\n"
+                "--- OUTPUT FORMAT ---\n"
+                "Section 1: Final Ranked Candidates\n"
+                "  [For each stock: final rank (from Python), composite score (from Python),\n"
+                "   2-sentence interpretation, CI statement]\n\n"
+                "Section 2: Excluded Stocks\n"
+                "  [Name | Reason (from Python exclusion flags)]\n\n"
+                "Section 3: Fundamental vs Statistical Conflicts\n"
+                "  [Only stocks with rank divergence >= 2 positions]\n\n"
+                "Section 4: Statistical Limitations & CONFIDENCE REPORTING\n"
+                "  [Survivorship bias, CI reliability, any data gaps from Stage 1]\n"
+                "  When interpreting 95% Wilson CI bounds, follow these rules strictly:\n"
+                "  - CI width < 0.10: state \"统计置信度高，胜率估计较为可靠\"\n"
+                "  - CI width 0.10–0.15: state \"统计置信度中等，胜率估计具参考价值\"\n"
+                "  - CI width > 0.15: state \"统计置信度低，真实胜率范围较宽，\n"
+                "    最低可能低至 [ci_low]，不宜作为高置信度依据\"\n"
+                "  - Never use the words \"stable\", \"reliable\", \"confirms\" when CI width > 0.15\n"
+                "  - Always include the phrase \"真实胜率最低可能为 [ci_low]\" in the CI statement.\n\n"
+                "Do not use absolute language such as '必然', '一定', '保证'.\n"
+                "Express probability tendencies as ranges, not point estimates.\n\n"
+                "Stage 1 Analysis Response:\n"
+                f"{stage1_analysis}\n\n"
+                "Statistical Candidates Data:\n"
+            )
+
+            for i, row in ranked_df.iterrows():
+                stage2_prompt += f"Stock: {row.get('name')}\n"
+                
+                comp_score = row.get('composite_score', np.nan)
+                if pd.notna(comp_score):
+                    stage2_prompt += f"  Python-computed composite score: {comp_score:.4f}\n"
+                else:
+                    stage2_prompt += "  Python-computed composite score: N/A\n"
+                    
+                win_adj = row.get('win_adj', np.nan)
+                dd_score = row.get('drawdown_score', np.nan)
+                risk_adj = row.get('risk_adj_return', np.nan)
+                stage2_prompt += f"  Components: win_adj={win_adj if pd.isna(win_adj) else f'{win_adj:.4f}'}×0.5, drawdown_score={dd_score if pd.isna(dd_score) else f'{dd_score:.4f}'}×0.3, risk_adj_return={risk_adj if pd.isna(risk_adj) else f'{risk_adj:.4f}'}×0.2\n"
+                
+                stage2_prompt += f"  Win Rate: {row.get('win_rate', 'N/A')} | Avg Return: {row.get('avg_return', 'N/A')} | Std Dev: {row.get('std_dev', 'N/A')}\n"
+                stage2_prompt += f"  Independent Samples: {row.get('independent_samples', 'N/A')} (raw: {row.get('sample_count', 'N/A')})\n"
+                stage2_prompt += f"  95% Wilson CI: [{row.get('ci_low', 'N/A')}, {row.get('ci_high', 'N/A')}]\n"
+                stage2_prompt += f"  ⚠️ Low statistical power: {'Yes' if row.get('low_stat_power', False) else 'No'}\n"
+                stage2_prompt += f"  High speculation flag: {'Yes' if row.get('flag_high_speculation', False) else 'No'}\n\n"
+
+            stage2_prompt += "Excluded Stocks:\n"
+            if not excluded_df.empty:
+                for i, row in excluded_df.iterrows():
+                    stage2_prompt += f"- {row.get('name')} | Reason: {row.get('exclusion_reason', 'Unknown')}\n"
+            else:
+                stage2_prompt += "- None\n"
+
+            progress(0.7, desc="连接本地 LM Studio 模型 (阶段二)...")
+            yield stage1_prompt, display_text1, "⏳ 正在唤起大模型，进行阶段二统计验证与综合排名..."
+            
+            stage2_analysis = ""
+            display_text2 = ""
+            try:
+                progress(0.8, desc="等待模型推理响应 (阶段二)...")
+                with requests.post(
+                    f"{lm_studio_url}/v1/chat/completions",
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": stage2_prompt}],
+                        "stream": True,
+                        "temperature": 0.3
+                    },
+                    stream=True,
+                    timeout=120
+                ) as r:
+                    if not r.ok:
+                        error_text = r.text
+                        logger.error(f"LM Studio returns error (Stage 2): {r.status_code} - {error_text}")
+                        yield stage1_prompt, display_text1, f"❌ LM Studio 报错 (状态码 {r.status_code}): {error_text}"
+                        return
+                        
+                    for line in r.iter_lines():
+                        if line:
+                            line_str = line.decode('utf-8') if isinstance(line, bytes) else line
+                            if line_str.startswith('data: '):
+                                line_str = line_str[6:]
+                            if line_str.strip() == '[DONE]':
+                                break
+                            try:
+                                data = json.loads(line_str)
+                                delta = data.get('choices', [{}])[0].get('delta', {})
+                                content = delta.get('content', '')
+                                if content:
+                                    stage2_analysis += content
+                            except json.JSONDecodeError:
+                                continue
+                            display_text2 = stage2_analysis
+                            if "<think>" in display_text2:
+                                display_text2 = display_text2.replace("<think>", "```text\n💭 思考过程:\n")
+                                if "</think>" in display_text2:
+                                    display_text2 = display_text2.replace("</think>", "\n```\n\n---\n\n**🤖 阶段二统计验证与排名:**\n")
+                                else:
+                                    display_text2 += "\n```"
+                            yield stage1_prompt, display_text1, display_text2
+                            
+                progress(1.0, desc="✅ AI 深度分析完成！")
+            except Exception as e:
+                logger.error(f"LM Studio API Error (Stage 2): {e}", exc_info=True)
+                yield stage1_prompt, display_text1, f"❌ Error connecting to LM Studio: {str(e)}"
+                return
 
         btn_ai_analysis.click(
             fn=do_ai_analysis,
             inputs=[wr_table, monitoring_stocks],
-            outputs=[ai_prompt_text, ai_response_md]
+            outputs=[ai_prompt_text, ai_response_stage1_md, ai_response_stage2_md]
         )
 
     # ════════════════════════════════════════════════════════════════════
@@ -880,8 +1159,8 @@ with gr.Blocks(
             logger.info(f"========== 开始 AI 提取趋势因子: {ts_code} ==========")
                 
             load_dotenv()
-            ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip('/')
-            model_name = os.getenv("OLLAMA_MODEL", "huihui_ai/qwen3-abliterated:30b-a3b-thinking-2507-q4_K_M")
+            lm_studio_url = os.getenv("LM_STUDIO_BASE_URL", "http://localhost:1234").rstrip('/')
+            model_name = os.getenv("LM_STUDIO_MODEL", "")
 
             prompt = (
                 f"You are a quantitative stock analyst. Analyze the following data for {ts_code} "
@@ -906,25 +1185,36 @@ with gr.Blocks(
 
             try:
                 with requests.post(
-                    f"{ollama_url}/api/generate",
+                    f"{lm_studio_url}/v1/chat/completions",
                     json={
                         "model": model_name,
-                        "prompt": prompt,
-                        "stream": True,  
-                        "options": {"temperature": 0.2}
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": True,
+                        "temperature": 0.2
                     },
                     stream=True,
                     timeout=90
                 ) as r:
                     if not r.ok:
-                        yield f"❌ Ollama 报错 (状态码 {r.status_code}): {r.text}", {}
+                        yield f"❌ LM Studio 报错 (状态码 {r.status_code}): {r.text}", {}
                         return
                         
                     full_response = ""
                     for line in r.iter_lines():
                         if line:
-                            data = json.loads(line)
-                            full_response += data.get("response", "")
+                            line_str = line.decode('utf-8') if isinstance(line, bytes) else line
+                            if line_str.startswith('data: '):
+                                line_str = line_str[6:]
+                            if line_str.strip() == '[DONE]':
+                                break
+                            try:
+                                data = json.loads(line_str)
+                                delta = data.get('choices', [{}])[0].get('delta', {})
+                                content = delta.get('content', '')
+                                if content:
+                                    full_response += content
+                            except json.JSONDecodeError:
+                                continue
                             
                             display_text = full_response
                             if "<think>" in display_text:
@@ -964,25 +1254,15 @@ with gr.Blocks(
             outputs=[kline_plot],
         )
 
-        with gr.Accordion("💡 关于模拟预测 K 线图的生成逻辑", open=False):
+        with gr.Accordion("💡 关于概率扇形区间图的生成逻辑", open=False):
             gr.Markdown("""
-            ### 模拟 K 线图的生成严格参照了“AI 深度分析”或“10日胜率分析”的因子，确保其视觉呈现与大数据复盘及AI视角的“期望中枢”保持一致。
-
+            ### 模拟概率区间的生成
+            Monte Carlo simulation (100 paths). This is a probabilistic range, not a price prediction. Past statistical patterns do not guarantee future results.
+            
             **真实市场的涨跌停与连续性限制：**
-            为了杜绝此前模拟中出现的“断崖式跳空”与“过大振幅失真”，全新升级的算法严格引入了A股的真实交易规则：
-            - **涨跌停板限制**：主板股票上限 ±10%，创业板/科创板上限 ±20%，北交所上限 ±30%。开盘、收盘、最高、最低均被严格裁剪在此区间。
-            - **价格连续性**：每日计算不再锚定于虚拟中枢，而是以前一交易日的**真实收盘价**作为次日的唯一基准点繁衍。
-
-            **模拟生成的具体步骤：**
-            1. **获取参数**：从 AI 提取或 10日胜率分析结果中读取日均期望收益 (Drift) 和日均波动率 (Volatility)。
-            2. **生成受控连续噪音**：预先生成 30 个满足波动率的正态分布随机收益，然后对其整体求和作“强制平缓”修正，以确保 30 天的累积总收益**丝毫不差地正好等于 `Drift × 30`**。
-            3. **日线生成 (逐日演绎)**：
-               - **收盘价**：`昨收价 × (1 + 修正后的当日随机收益)`，并被当日的 ±限制百分比 强行截断。
-               - **开盘价**：以只有极小波动的噪音在昨收价附近产生跳空。
-               - **最高/最低价**：在当日实体 K 线基础上生成合理比例的随机上下影线，且上限/下限绝不可突破当日涨跌停板价。
-            4. **固定随机种子**：引擎默认运用股票代码的 MD5 散列作为随机生成的恒定种子，确保基准数据不变时预测的视觉轨道是唯一的参考物。
-
-            *注意：由于经过了一定的人工修正与极值裁剪以求视觉真实，它主要用于辅助形态参考，不能代替实际交易决策。*
+            算法严格引入了A股的真实交易规则：
+            - **涨跌停板限制**：主板股票上限 ±10%，创业板/科创板上限 ±20%，北交所上限 ±30%。
+            - **概率区间显示**：运行100次蒙特卡洛随机路径模拟，并最终绘制p10, p50, p90的概率分布边界。
             """)
 
     # ════════════════════════════════════════════════════════════════════
@@ -991,7 +1271,7 @@ with gr.Blocks(
     btn_winrate.click(
         fn=do_winrate,
         inputs=[monitoring_stocks, wr_years, wr_horizon],
-        outputs=[wr_status, wr_table, kline_input],
+        outputs=[wr_status, wr_table, kline_input, wr_sector_warning],
     )
     btn_kline.click(
         fn=build_kline_chart,
