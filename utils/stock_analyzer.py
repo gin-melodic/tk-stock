@@ -106,21 +106,22 @@ def get_annual_roe(ts_code, years=3, get_fina_indicator_func=None):
         current_year = datetime.now().year
         start_year = current_year - years
         
-        # 获取财务指标数据
-        fina_df = get_fina_indicator_func(ts_code=ts_code, start_date=f'{start_year}0101') if get_fina_indicator_func else pd.DataFrame()
+        # 获取财务指标数据（不传start_date以复用缓存）
+        fina_df = get_fina_indicator_func(ts_code=ts_code) if get_fina_indicator_func else pd.DataFrame()
         
         # 筛选年度数据（报告期类型为年报）
-        fina_df['end_date'] = pd.to_datetime(fina_df['end_date'].astype(str), format='%Y%m%d', errors='coerce')
-        annual_data = fina_df[fina_df['end_date'].dt.month == 12]
+        if not fina_df.empty and 'end_date' in fina_df.columns:
+            fina_df['end_date'] = pd.to_datetime(fina_df['end_date'].astype(str), format='%Y%m%d', errors='coerce')
+            fina_df = fina_df[fina_df['end_date'].dt.year >= start_year]
+            annual_data = fina_df[fina_df['end_date'].dt.month == 12]
         
-        # 提取ROE数据
-        roe_data = annual_data['roe'].dropna()
-        
-        # 返回最近几年的平均ROE，即使数据不足也返回现有数据的平均值
-        if len(roe_data) > 0:
-            return roe_data.head(min(years, len(roe_data))).mean()
-        else:
-            return None
+            # 提取ROE数据
+            roe_data = annual_data['roe'].dropna()
+            
+            # 返回最近几年的平均ROE，即使数据不足也返回现有数据的平均值
+            if len(roe_data) > 0:
+                return roe_data.head(min(years, len(roe_data))).mean()
+        return None
     except Exception as e:
         logger.debug(f"获取{ts_code}的ROE数据时出错: {e}")
         return None
@@ -166,7 +167,7 @@ def get_cash_flow(ts_code, years=3, get_cashflow_func=None):
         start_year = current_year - years
         
         # 获取现金流量表数据 (n_cashflow_act 在 cashflow API 中，不在 fina_indicator 中)
-        cashflow_df = get_cashflow_func(ts_code=ts_code, start_date=f'{start_year}0101') if get_cashflow_func else pd.DataFrame()
+        cashflow_df = get_cashflow_func(ts_code=ts_code) if get_cashflow_func else pd.DataFrame()
         
         if cashflow_df.empty:
             logger.debug(f"{ts_code}: 现金流量表数据为空")

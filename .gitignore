@@ -171,3 +171,5 @@ cython_debug/
 
 # Log files
 *.log
+
+screen_cache.json

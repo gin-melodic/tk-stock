@@ -8,6 +8,26 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from services import core_logic
 from database import db_manager
+import json
+import os
+
+SCREEN_CACHE_FILE = "screen_cache.json"
+
+def load_screen_cache():
+    if os.path.exists(SCREEN_CACHE_FILE):
+        try:
+            with open(SCREEN_CACHE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except:
+            pass
+    return {}
+
+def save_screen_cache(data):
+    try:
+        with open(SCREEN_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except:
+        pass
 
 # 设置日志
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -323,14 +343,176 @@ def run_winrate_analysis(candidates_df: pd.DataFrame, years: int = 3, horizon: i
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# K 线图
+# K 线图 —— 历史校准 + AR(1) + 简化 GARCH 模拟
 # ════════════════════════════════════════════════════════════════════════════
 
+def calibrate_from_history(k_data: pd.DataFrame) -> dict:
+    """
+    Extract statistical features from recent K-line history for simulation calibration.
+    Uses up to 60 trading days of data. Returns a dict of calibration parameters.
+    """
+    df = k_data.copy()
+    # Ensure numeric types
+    for col in ['open', 'high', 'low', 'close', 'vol']:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+
+    df = df.dropna(subset=['open', 'high', 'low', 'close'])
+    if len(df) < 10:
+        logger.warning("calibrate_from_history: insufficient data (<10 rows), using defaults")
+        return {
+            'hist_drift': 0.0, 'hist_vol': 0.02,
+            'gap_mean': 0.0, 'gap_std': 0.005,
+            'body_ratio_mean': 0.5,
+            'upper_shadow_ratio': 0.25, 'lower_shadow_ratio': 0.25,
+            'ret_autocorr': 0.0, 'vol_persistence': 0.3,
+            'vol_mean': 10000, 'vol_std_ratio': 0.3,
+            'data_days': 0,
+        }
+
+    # Daily close-to-close returns
+    closes = df['close'].values.astype(float)
+    daily_returns = np.diff(closes) / closes[:-1]
+
+    hist_drift = float(np.mean(daily_returns))
+    hist_vol = float(np.std(daily_returns, ddof=1)) if len(daily_returns) > 1 else 0.02
+    if hist_vol <= 0:
+        hist_vol = 0.02
+
+    # Overnight gap: (open_t - close_{t-1}) / close_{t-1}
+    opens = df['open'].values.astype(float)
+    gaps = (opens[1:] - closes[:-1]) / closes[:-1]
+    gap_mean = float(np.mean(gaps)) if len(gaps) > 0 else 0.0
+    gap_std = float(np.std(gaps, ddof=1)) if len(gaps) > 1 else 0.005
+    if gap_std <= 0:
+        gap_std = 0.005
+
+    # Intraday shape ratios: body vs full range, upper/lower shadow
+    highs = df['high'].values.astype(float)
+    lows = df['low'].values.astype(float)
+    full_range = highs - lows
+    body = np.abs(closes - opens)
+
+    # Avoid division by zero for flat candles
+    valid_mask = full_range > 1e-8
+    if valid_mask.sum() > 0:
+        body_ratio_mean = float(np.mean(body[valid_mask] / full_range[valid_mask]))
+        upper_shadow = highs - np.maximum(closes, opens)
+        lower_shadow = np.minimum(closes, opens) - lows
+        upper_shadow_ratio = float(np.mean(upper_shadow[valid_mask] / full_range[valid_mask]))
+        lower_shadow_ratio = float(np.mean(lower_shadow[valid_mask] / full_range[valid_mask]))
+    else:
+        body_ratio_mean = 0.5
+        upper_shadow_ratio = 0.25
+        lower_shadow_ratio = 0.25
+
+    # Return autocorrelation (lag-1): negative = mean-reverting, positive = trending
+    if len(daily_returns) > 2:
+        ret_autocorr = float(np.corrcoef(daily_returns[:-1], daily_returns[1:])[0, 1])
+        if np.isnan(ret_autocorr):
+            ret_autocorr = 0.0
+    else:
+        ret_autocorr = 0.0
+
+    # Simplified GARCH persistence: how much yesterday's squared residual
+    # carries into today's variance.  α = corr(ε²_t, ε²_{t-1}), clamped to [0.05, 0.7]
+    if len(daily_returns) > 3:
+        centered = daily_returns - hist_drift
+        sq = centered ** 2
+        if np.std(sq[:-1]) > 1e-12 and np.std(sq[1:]) > 1e-12:
+            vol_persistence = float(np.corrcoef(sq[:-1], sq[1:])[0, 1])
+            vol_persistence = max(0.05, min(0.7, vol_persistence))
+        else:
+            vol_persistence = 0.3
+    else:
+        vol_persistence = 0.3
+
+    # Volume statistics
+    vol_values = df['vol'].values.astype(float) if 'vol' in df.columns else np.array([10000])
+    vol_mean = float(np.mean(vol_values[-20:])) if len(vol_values) >= 20 else float(np.mean(vol_values))
+    vol_std_ratio = float(np.std(vol_values[-20:]) / vol_mean) if vol_mean > 0 and len(vol_values) >= 20 else 0.3
+
+    cal = {
+        'hist_drift': hist_drift,
+        'hist_vol': hist_vol,
+        'gap_mean': gap_mean,
+        'gap_std': gap_std,
+        'body_ratio_mean': body_ratio_mean,
+        'upper_shadow_ratio': upper_shadow_ratio,
+        'lower_shadow_ratio': lower_shadow_ratio,
+        'ret_autocorr': ret_autocorr,
+        'vol_persistence': vol_persistence,
+        'vol_mean': vol_mean,
+        'vol_std_ratio': vol_std_ratio,
+        'data_days': len(df),
+    }
+
+    logger.info(
+        f"[calibrate] days={len(df)}, drift={hist_drift:.5f}, vol={hist_vol:.5f}, "
+        f"gap_μ={gap_mean:.5f}, gap_σ={gap_std:.5f}, body_ratio={body_ratio_mean:.3f}, "
+        f"autocorr={ret_autocorr:.3f}, garch_α={vol_persistence:.3f}"
+    )
+    return cal
+
+
+def _generate_calibration_summary(cal: dict, ai_applied: bool) -> str:
+    """
+    Generate a human-readable one-line summary of calibration characteristics.
+    """
+    vol = cal['hist_vol']
+    autocorr = cal['ret_autocorr']
+    gap_std = cal['gap_std']
+
+    # Volatility level
+    if vol < 0.015:
+        vol_desc = "低波动"
+    elif vol < 0.030:
+        vol_desc = "中等波动"
+    elif vol < 0.050:
+        vol_desc = "较高波动"
+    else:
+        vol_desc = "高波动"
+
+    # Mean-reversion vs momentum
+    if autocorr < -0.15:
+        corr_desc = "明显均值回复"
+    elif autocorr < -0.05:
+        corr_desc = "轻微均值回复"
+    elif autocorr < 0.05:
+        corr_desc = "无明显趋势延续"
+    elif autocorr < 0.15:
+        corr_desc = "轻微动量延续"
+    else:
+        corr_desc = "明显动量延续"
+
+    # Gap size
+    if gap_std < 0.005:
+        gap_desc = "跳空较小"
+    elif gap_std < 0.012:
+        gap_desc = "跳空适中"
+    else:
+        gap_desc = "跳空较大"
+
+    source = "历史校准 + AI 方向偏置" if ai_applied else "纯历史校准"
+    return f"📊 基于最近 {cal['data_days']} 天{source}：{vol_desc}、{corr_desc}、{gap_desc}"
+
+
 def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = None):
-    """获取 K 线数据并用 Plotly 绘制蜡烛图，包含未来 30 天的模拟预测 K 线"""
+    """
+    Build a K-line (candlestick) chart with 30-day simulated forecast.
+    
+    The simulation uses history-calibrated parameters:
+    - AR(1) for return autocorrelation (mean-reversion / momentum)
+    - Simplified GARCH(1,1) for volatility clustering
+    - Empirical gap, body/shadow ratio distributions
+    - AI drift blending: final_drift = 0.7 × hist_drift + 0.3 × AI_drift (clamped)
+    - AI volatility is always ignored; volatility comes from history only
+    
+    Returns: (fig, calibration_summary_str, calibration_detail_str)
+    """
     if not stock_str or not isinstance(stock_str, str) or not stock_str.strip():
         logger.warning("构建 K 线图失败: 未提供股票代码")
-        return None
+        return None, "", ""
 
     import re
     import hashlib
@@ -340,58 +522,63 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
     else:
         ts_code = stock_str.strip()
 
-    logger.info(f"========== 开始生成 K 线图及预测: {ts_code} ==========")
+    logger.info(f"========== 开始生成 K 线图及预测 (历史校准版): {ts_code} ==========")
 
     k_data = core_logic.get_k_line_chart_data(ts_code)
 
     if k_data is None or k_data.empty:
         logger.warning(f"构建 K 线图失败: 无法获取 {ts_code} 的历史 K 线数据")
-        return None
+        return None, "", ""
 
     k_data['is_simulated'] = False
 
-    # 优先使用 AI 提取的因子，如果不存在，则回退到胜率分析结果
-    drift = 0.0
-    volatility = 0.02
-    
-    if ai_factors and isinstance(ai_factors, dict) and "drift" in ai_factors and "volatility" in ai_factors:
+    # ── Step 1: Calibrate from historical data ─────────────────────────────
+    cal = calibrate_from_history(k_data)
+
+    # ── Step 2: Determine drift (blend history + AI) and volatility ────────
+    hist_drift = cal['hist_drift']
+    hist_vol = cal['hist_vol']
+    ai_drift_applied = False
+
+    if ai_factors and isinstance(ai_factors, dict) and "drift" in ai_factors:
         try:
-            drift = float(ai_factors.get("drift", 0.0))
-            volatility = float(ai_factors.get("volatility", 0.02))
-            logger.info(f"[{ts_code}] 成功应用 AI 提取因子: drift={drift}, volatility={volatility}")
-        except:
-            pass
-    elif wr_df is not None and not wr_df.empty:
-        row = wr_df[wr_df['股票代码'] == ts_code]
-        if not row.empty:
-            avg_ret = row.iloc[0].get('平均收益', 0)
-            std_ret = row.iloc[0].get('收益标准差', 0)
-            try:
-                if pd.notna(avg_ret) and avg_ret != "":
-                    drift = float(avg_ret) / 10.0
-                if pd.notna(std_ret) and std_ret != "":
-                    volatility = float(std_ret) / np.sqrt(10.0)
-                logger.info(f"[{ts_code}] 成功应用统计胜率因子: drift={drift}, volatility={volatility}")
-            except Exception as e:
-                logger.warning(f"解析胜率参数失败: {e}")
+            ai_drift_raw = float(ai_factors.get("drift", 0.0))
+            # Clamp AI drift to within ±1.5σ of historical drift
+            clamp_range = 1.5 * hist_vol
+            ai_drift_clamped = max(hist_drift - clamp_range,
+                                   min(hist_drift + clamp_range, ai_drift_raw))
+            # Blend: 70% history + 30% AI
+            final_drift = 0.7 * hist_drift + 0.3 * ai_drift_clamped
+            ai_drift_applied = True
+            logger.info(
+                f"[{ts_code}] AI drift blending: AI_raw={ai_drift_raw:.5f}, "
+                f"AI_clamped={ai_drift_clamped:.5f}, hist={hist_drift:.5f}, "
+                f"final={final_drift:.5f}"
+            )
+        except Exception:
+            final_drift = hist_drift
+    else:
+        final_drift = hist_drift
 
-    if volatility <= 0 or pd.isna(volatility):
-        volatility = 0.02
-    if pd.isna(drift):
-        drift = 0.0
+    # Volatility ALWAYS from history (AI volatility is ignored)
+    final_vol = hist_vol
 
-    logger.info(f"[{ts_code}] 最终用于生成的参数: drift={drift:.4f}, volatility={volatility:.4f}")
+    logger.info(
+        f"[{ts_code}] 最终参数: drift={final_drift:.5f}, vol={final_vol:.5f}, "
+        f"autocorr={cal['ret_autocorr']:.3f}, garch_α={cal['vol_persistence']:.3f}, "
+        f"AI_applied={ai_drift_applied}"
+    )
 
-    # 生成后 30 个交易日的模拟数据
+    # ── Step 3: Generate 30 simulated trading days ─────────────────────────
     last_date_str = str(k_data['trade_date'].iloc[-1])
     if len(last_date_str) == 8:
         last_date = datetime.strptime(last_date_str, '%Y%m%d')
     else:
         last_date = pd.to_datetime(last_date_str)
-        
-    last_close = k_data['close'].iloc[-1]
-    
-    # 根据股票代码判断涨跌停幅度限制
+
+    last_close = float(k_data['close'].iloc[-1])
+
+    # Price limit by board type
     limit_pct = 0.10
     pure_code = ts_code.split('.')[0]
     if pure_code.startswith('688') or pure_code.startswith('300'):
@@ -401,42 +588,117 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
 
     np.random.seed(int(hashlib.md5(ts_code.encode()).hexdigest(), 16) % (2**32))
 
-    # 为了让最终 30 天累计收益正好等于预期 (drift * 30)，并保持每天的连续性
-    # 我们可以先生成 30 天的随机收益率，然后将它们的和强制平移到目标收益。
-    target_cumulative_return = drift * 30
-    
-    # 因为有这套强行平移机制，原始输入的 volatility 如果过大，平移后极易碰到涨跌停导致失真。
-    # 这里将输入的标准差作适当衰减，避免日内波动过于夸张 (真实市场大部分时间波动较小)
-    adjusted_volatility = min(volatility, limit_pct * 0.5)
-    
-    paths = 100
-    days = 30
-    sim_closes_matrix = np.zeros((paths, days))
-    
+    # Simulation parameters from calibration
+    alpha = cal['vol_persistence']          # GARCH persistence
+    rho = cal['ret_autocorr']               # AR(1) coefficient
+    gap_mean = cal['gap_mean']
+    gap_std = cal['gap_std']
+    body_ratio_mean = cal['body_ratio_mean']
+    upper_shadow_ratio = cal['upper_shadow_ratio']
+    lower_shadow_ratio = cal['lower_shadow_ratio']
+    vol_mean = cal['vol_mean']
+    vol_std_ratio = cal['vol_std_ratio']
+
+    # Target cumulative drift with soft guidance (not hard shift)
+    target_total_drift = final_drift * 30
+
     sim_dates = []
+    sim_opens = []
+    sim_highs = []
+    sim_lows = []
+    sim_closes = []
+    sim_vols = []
+
     current_date = last_date
-    for d in range(days):
+    current_price = last_close
+    prev_ret = 0.0                           # for AR(1)
+    sigma_t = final_vol                      # current conditional volatility
+    long_term_var = final_vol ** 2           # long-run variance for GARCH
+    cumulative_drift = 0.0                   # track accumulated drift for soft guidance
+
+    for d in range(30):
         current_date += timedelta(days=1)
         while current_date.weekday() >= 5:
             current_date += timedelta(days=1)
         sim_dates.append(current_date.strftime('%Y%m%d'))
-        
-        
-        # 最高最低价在实体基础上加入影线扰动，且不得超过当天的涨跌停板
-        intra_vol = adjusted_volatility * 0.5
-        high_bump = abs(np.random.normal(0, intra_vol)) * current_price
-        low_bump = abs(np.random.normal(0, intra_vol)) * current_price
-        
-        sim_high = min(max_px_limit, base_high + high_bump)
-        sim_low = max(min_px_limit, base_low - low_bump)
-        
-        sim_opens.append(sim_open)
-        sim_highs.append(sim_high)
-        sim_lows.append(sim_low)
-        sim_closes.append(sim_close)
-        
-        sim_vols.append(max(0, avg_volume * np.random.normal(1, 0.3)))
-        current_price = sim_close  # 真实世界中次盘的基准始终是昨收价
+
+        # -- GARCH(1,1) simplified: update conditional volatility --
+        # σ²_t = (1-α)·σ²_long + α·(prev_innovation)²
+        prev_innovation = prev_ret - final_drift
+        sigma_t_sq = (1.0 - alpha) * long_term_var + alpha * (prev_innovation ** 2)
+        sigma_t = np.sqrt(max(sigma_t_sq, (final_vol * 0.3) ** 2))  # floor at 30% of long-run vol
+        # Cap at price-limit / 3 to avoid degenerate spikes
+        sigma_t = min(sigma_t, limit_pct / 3.0)
+
+        # -- Soft drift guidance --
+        # In the second half, gently nudge drift toward target
+        if d >= 15:
+            remaining = 30 - d
+            drift_gap = target_total_drift - cumulative_drift
+            nudge = drift_gap / remaining * 0.3  # gentle 30% correction per step
+        else:
+            nudge = 0.0
+
+        # -- AR(1) + noise: r_t = drift + nudge + ρ·r_{t-1} + σ_t·Z --
+        z_ret = np.random.normal(0, 1)
+        daily_ret = final_drift + nudge + rho * prev_ret + sigma_t * z_ret
+        prev_ret = daily_ret
+        cumulative_drift += daily_ret
+
+        # Price limits
+        max_px = current_price * (1 + limit_pct)
+        min_px = current_price * (1 - limit_pct)
+
+        # -- Open price from gap distribution --
+        gap = np.random.normal(gap_mean, gap_std)
+        sim_open = current_price * (1 + gap)
+        sim_open = max(min_px, min(max_px, sim_open))
+
+        # -- Close price --
+        sim_close = current_price * (1 + daily_ret)
+        sim_close = max(min_px, min(max_px, sim_close))
+
+        # -- High/Low from empirical shadow ratios --
+        body_size = abs(sim_close - sim_open)
+        if body_size < 1e-6:
+            body_size = current_price * sigma_t * 0.5  # fallback for doji
+
+        # Total candle range ~ body / body_ratio_mean (with noise)
+        ratio_noise = max(0.2, np.random.normal(body_ratio_mean, 0.1))
+        total_range = body_size / ratio_noise if ratio_noise > 0.05 else body_size * 2
+
+        candle_top = max(sim_open, sim_close)
+        candle_bot = min(sim_open, sim_close)
+
+        # Distribute remaining range into upper and lower shadows
+        shadow_total = max(0, total_range - body_size)
+        upper_frac = max(0.05, np.random.normal(upper_shadow_ratio, 0.08))
+        lower_frac = max(0.05, np.random.normal(lower_shadow_ratio, 0.08))
+        frac_sum = upper_frac + lower_frac
+        upper_frac /= frac_sum
+        lower_frac /= frac_sum
+
+        sim_high = candle_top + shadow_total * upper_frac
+        sim_low = candle_bot - shadow_total * lower_frac
+
+        # Enforce price limits on high/low
+        sim_high = min(max_px, sim_high)
+        sim_low = max(min_px, sim_low)
+
+        # Ensure high >= max(open, close) and low <= min(open, close)
+        sim_high = max(sim_high, candle_top)
+        sim_low = min(sim_low, candle_bot)
+
+        sim_opens.append(round(sim_open, 2))
+        sim_highs.append(round(sim_high, 2))
+        sim_lows.append(round(sim_low, 2))
+        sim_closes.append(round(sim_close, 2))
+
+        # Volume with historical variance
+        sim_vol = max(0, vol_mean * np.random.normal(1.0, vol_std_ratio))
+        sim_vols.append(sim_vol)
+
+        current_price = sim_close
 
     sim_df = pd.DataFrame({
         'trade_date': sim_dates,
@@ -445,19 +707,20 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
         'low': sim_lows,
         'close': sim_closes,
         'vol': sim_vols,
-        'is_simulated': True
+        'is_simulated': True,
     })
-    
+
     combined = pd.concat([k_data, sim_df], ignore_index=True)
 
+    # ── Step 4: Build Plotly figure ────────────────────────────────────────
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True,
         vertical_spacing=0.03,
         row_heights=[0.7, 0.3],
-        subplot_titles=[f'{ts_code} 日K线 (含30天趋势预测)', '成交量']
+        subplot_titles=[f'{ts_code} 日K线 (含30天历史校准预测)', '成交量']
     )
 
-    # 历史蜡烛图
+    # Historical candles
     hist_data = combined[~combined['is_simulated']]
     fig.add_trace(go.Candlestick(
         x=hist_data['trade_date'],
@@ -472,7 +735,7 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
         decreasing_fillcolor='#26a69a',
     ), row=1, col=1)
 
-    # 模拟预测蜡烛图
+    # Simulated candles
     sim_data = combined[combined['is_simulated']]
     fig.add_trace(go.Candlestick(
         x=sim_data['trade_date'],
@@ -481,13 +744,13 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
         low=sim_data['low'],
         close=sim_data['close'],
         name='预测K线',
-        increasing_line_color='#ffb74d',  # orange
-        decreasing_line_color='#64b5f6',  # light blue
+        increasing_line_color='#ffb74d',
+        decreasing_line_color='#64b5f6',
         increasing_fillcolor='#ffb74d',
         decreasing_fillcolor='#64b5f6',
     ), row=1, col=1)
 
-    # 成交量 - 历史
+    # Volume - historical
     if 'vol' in hist_data.columns:
         colors_hist = ['#ef5350' if row['close'] >= row['open'] else '#26a69a'
                        for _, row in hist_data.iterrows()]
@@ -499,7 +762,7 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
             showlegend=False,
         ), row=2, col=1)
 
-    # 成交量 - 模拟预测
+    # Volume - simulated
     if 'vol' in sim_data.columns:
         colors_sim = ['#ffb74d' if row['close'] >= row['open'] else '#64b5f6'
                       for _, row in sim_data.iterrows()]
@@ -522,11 +785,30 @@ def build_kline_chart(stock_str: str, wr_df: pd.DataFrame, ai_factors: dict = No
     )
     fig.update_xaxes(type='category', row=1, col=1)
     fig.update_xaxes(type='category', row=2, col=1)
-    
-    # 历史与预测的分割线
+
+    # Divider between historical and simulated
     fig.add_vline(x=len(hist_data)-0.5, line_width=2, line_dash="dash", line_color="white", opacity=0.5)
 
-    return fig
+    # ── Step 5: Generate calibration text for UI ──────────────────────────
+    summary_text = _generate_calibration_summary(cal, ai_drift_applied)
+
+    detail_lines = [
+        f"| 参数 | 值 |",
+        f"|------|------|",
+        f"| 校准天数 | {cal['data_days']} 天 |",
+        f"| 历史日漂移 (drift) | {cal['hist_drift']:.5f} |",
+        f"| 最终日漂移 (含AI) | {final_drift:.5f} |",
+        f"| 历史日波动率 (vol) | {cal['hist_vol']:.5f} |",
+        f"| 跳空均值 / 标准差 | {cal['gap_mean']:.5f} / {cal['gap_std']:.5f} |",
+        f"| 实体占比均值 | {cal['body_ratio_mean']:.3f} |",
+        f"| 上影线 / 下影线比例 | {cal['upper_shadow_ratio']:.3f} / {cal['lower_shadow_ratio']:.3f} |",
+        f"| 收益率自相关 (AR1) | {cal['ret_autocorr']:.3f} |",
+        f"| 波动率聚类 (GARCH α) | {cal['vol_persistence']:.3f} |",
+        f"| AI 方向偏置 | {'已启用' if ai_drift_applied else '未启用'} |",
+    ]
+    detail_text = "\n".join(detail_lines)
+
+    return fig, summary_text, detail_text
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -559,15 +841,16 @@ with gr.Blocks(
     # Tab 1: 股票筛选
     # ════════════════════════════════════════════════════════════════════
     with gr.Tab("📊 股票筛选"):
+        screen_cache = load_screen_cache()
         gr.Markdown("### 参数设置\n调整分位数阈值与换手率门槛，点击「开始筛选」。")
         with gr.Row():
             with gr.Column(scale=1):
-                mv_slider = gr.Slider(5, 80, value=20, step=1, label="市值分位数 (%)")
-                pe_slider = gr.Slider(5, 80, value=25, step=1, label="估值分位数 (PE*PB) (%)")
+                mv_slider = gr.Slider(5, 80, value=screen_cache.get("mv", 20), step=1, label="市值分位数 (%)")
+                pe_slider = gr.Slider(5, 80, value=screen_cache.get("pe", 25), step=1, label="估值分位数 (PE*PB) (%)")
             with gr.Column(scale=1):
-                pb_slider = gr.Slider(5, 80, value=25, step=1, label="质量分位数 (ROE) (%)")
-                pct_slider = gr.Slider(5, 80, value=20, step=1, label="90日动量分位数 (%)")
-                ma20_override_slider = gr.Slider(0.85, 1.00, value=default_ma20_multiplier, step=0.01, label="MA20入场阈值系数 (0.85=宽松/1.00=严格右侧)")
+                pb_slider = gr.Slider(5, 80, value=screen_cache.get("pb", 25), step=1, label="质量分位数 (ROE) (%)")
+                pct_slider = gr.Slider(5, 80, value=screen_cache.get("pct", 20), step=1, label="90日动量分位数 (%)")
+                ma20_override_slider = gr.Slider(0.85, 1.00, value=screen_cache.get("ma20", default_ma20_multiplier), step=0.01, label="MA20入场阈值系数 (0.85=宽松/1.00=严格右侧)")
             with gr.Column(scale=1):
                 btn_screen = gr.Button("🚀 开始筛选", variant="primary", size="lg")
                 btn_clear_cache = gr.Button("🧹 清除当日结果", variant="secondary")
@@ -580,6 +863,13 @@ with gr.Blocks(
         monitor_msg = gr.Textbox(label="", interactive=False, visible=False)
 
         def do_screen(mv, pe, pb, pct, ma20_override):
+            save_screen_cache({
+                "mv": mv,
+                "pe": pe,
+                "pb": pb,
+                "pct": pct,
+                "ma20": ma20_override
+            })
             status, df = core_logic.run_stock_selection(mv, pe, pb, pct, ma20_override)
             if isinstance(status, dict) and status.get("type") == "bottleneck_warning":
                 warning_msg = status.get("warning_msg", "")
@@ -819,8 +1109,18 @@ with gr.Blocks(
                     rec['positive_cash_flow'] = m_row.get('正现金流', 'N/A')
                     rec['debt_ratio'] = m_row.get('负债比率', 'N/A')
                     rec['industry'] = m_row.get('Industry', 'Unknown')
-                    rec['netprofit_yoy_t0'] = pd.to_numeric(m_row.get('netprofit_yoy_t0', 'NaN'), errors='coerce')
-                    rec['netprofit_yoy_t1'] = pd.to_numeric(m_row.get('netprofit_yoy_t1', 'NaN'), errors='coerce')
+                    
+                    def _parse_pct(val):
+                        if pd.isna(val): return float('nan')
+                        if isinstance(val, str):
+                            val = val.replace('%', '').strip()
+                        return pd.to_numeric(val, errors='coerce')
+                        
+                    t0_val = m_row.get('净利润增速(近期)') if '净利润增速(近期)' in m_row else m_row.get('netprofit_yoy_t0')
+                    t1_val = m_row.get('净利润增速(上期)') if '净利润增速(上期)' in m_row else m_row.get('netprofit_yoy_t1')
+                    
+                    rec['netprofit_yoy_t0'] = _parse_pct(t0_val)
+                    rec['netprofit_yoy_t1'] = _parse_pct(t1_val)
                     
                     rec['ma20'] = row.get('MA20', 'N/A')
                     rec['ma60'] = row.get('MA60', 'N/A')
@@ -1128,15 +1428,22 @@ with gr.Blocks(
     # Tab 4: K 线图
     # ════════════════════════════════════════════════════════════════════
     with gr.Tab("📉 K线图"):
-        gr.Markdown("### 股票 K 线图与 AI 模拟预测\n选择候选股票，先通过 AI 获取预测因子，再绘制包含模拟趋势的 K 线图。")
+        gr.Markdown(
+            "### 股票 K 线图与历史校准模拟预测\n"
+            "选择候选股票，可选通过 AI 获取方向偏置因子，再绘制基于历史统计校准的模拟趋势 K 线图。\n\n"
+            "💡 *K 线形态由最近 60 天历史统计特征生成，方向偏置可叠加 AI 判断。这不是确定性预测，而是统计风格更贴近该股票历史行为的模拟结果。*"
+        )
         with gr.Row():
             kline_input = gr.Dropdown(label="选择候选股票 (需先执行胜率分析)", choices=[], scale=2)
-            btn_extract_factors = gr.Button("🧠 1. AI 提取波动因子", variant="primary", size="lg")
-            btn_kline = gr.Button("📉 2. 绘制包含模拟预测的K线图", size="lg")
+            btn_extract_factors = gr.Button("🧠 1. AI 提取方向因子 (可选)", variant="secondary", size="lg")
+            btn_kline = gr.Button("📉 2. 绘制历史校准预测K线图", variant="primary", size="lg")
 
         ai_factor_md = gr.Markdown("等待 AI 提取...", label="AI 因子分析结果", elem_classes="status-box")
         ai_factors_state = gr.State(value={})
         kline_plot = gr.Plot(label="K 线图与预测", container=False)
+        kline_calibration_summary = gr.Markdown("", visible=True)
+        with gr.Accordion("🔬 模型校准详情 (进阶)", open=False):
+            kline_calibration_detail = gr.Markdown("")
 
         def extract_ai_factors(stock_str, wr_df, monitor_df, progress=gr.Progress()):
             if not stock_str or not isinstance(stock_str, str) or not stock_str.strip():
@@ -1248,21 +1555,33 @@ with gr.Blocks(
                 logger.error(f"提取因子时异常: {e}", exc_info=True)
                 yield f"❌ Error: {str(e)}", {}
 
-        btn_kline.click(
-            fn=build_kline_chart,
-            inputs=[kline_input, wr_table],
-            outputs=[kline_plot],
-        )
-
-        with gr.Accordion("💡 关于概率扇形区间图的生成逻辑", open=False):
+        with gr.Accordion("💡 关于预测 K 线的生成逻辑", open=False):
             gr.Markdown("""
-            ### 模拟概率区间的生成
-            Monte Carlo simulation (100 paths). This is a probabilistic range, not a price prediction. Past statistical patterns do not guarantee future results.
+            ### 历史校准模拟引擎
             
-            **真实市场的涨跌停与连续性限制：**
-            算法严格引入了A股的真实交易规则：
-            - **涨跌停板限制**：主板股票上限 ±10%，创业板/科创板上限 ±20%，北交所上限 ±30%。
-            - **概率区间显示**：运行100次蒙特卡洛随机路径模拟，并最终绘制p10, p50, p90的概率分布边界。
+            预测 K 线的生成**不是**简单的随机游走，而是基于该股票最近 60 个交易日的真实 K 线数据  
+            提取 **7 项统计特征** 后进行参数化模拟：
+            
+            | 特征 | 说明 |
+            |------|------|
+            | **日漂移 (drift)** | 近期日均收益率趋势 |
+            | **日波动率 (vol)** | 近期日收益率标准差 |
+            | **跳空分布** | 隔夜开盘跳空的均值与标准差 |
+            | **实体/影线比例** | K 线实体占全幅比例、上下影线分布 |
+            | **收益率自相关 (AR1)** | 均值回复或动量延续倾向 |
+            | **波动率聚类 (GARCH α)** | 大波动后续跟随大波动的程度 |
+            
+            **AI 方向偏置（可选）：**  
+            如果用户点击了「AI 提取方向因子」，AI 给出的 drift 会以 30% 权重混入历史 drift（截断至 ±1.5σ 范围内），  
+            但 **波动率始终由历史数据决定**，确保 K 线形态不失真。
+            
+            **A 股交易规则约束：**
+            - **涨跌停板限制**：主板 ±10%，创业板/科创板 ±20%，北交所 ±30%
+            - 每根模拟 K 线的 open/high/low/close 均严格受限于当日涨跌停板
+            
+            ⚠️ **重要提示**：这是基于历史统计特征的蒙特卡洛模拟，不是价格预测。  
+            过往统计模式不保证未来重现。模拟目的是让预测 K 线在视觉与统计风格上更贴近  
+            该股票的真实日 K 形态，仅供参考。
             """)
 
     # ════════════════════════════════════════════════════════════════════
@@ -1276,7 +1595,7 @@ with gr.Blocks(
     btn_kline.click(
         fn=build_kline_chart,
         inputs=[kline_input, wr_table, ai_factors_state],
-        outputs=[kline_plot],
+        outputs=[kline_plot, kline_calibration_summary, kline_calibration_detail],
     )
     btn_extract_factors.click(
         fn=extract_ai_factors,
@@ -1319,7 +1638,9 @@ with gr.Blocks(
                 'positive_cash_flow': '正现金流',
                 'debt_ratio': '负债比率',
                 'win_rate_10d': '10日胜率',
-                'win_rate_samples': '样本数'
+                'win_rate_samples': '样本数',
+                'netprofit_yoy_t0': '净利润增速(近期)',
+                'netprofit_yoy_t1': '净利润增速(上期)'
             }
             df = df.rename(columns=rename_map)
             # 格式化百分比显示

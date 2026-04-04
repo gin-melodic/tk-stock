@@ -145,7 +145,9 @@ def run_stock_selection(mv_percentile, pe_percentile, pb_percentile, pct_chg_per
                 'positive_cash_flow': '正现金流',
                 'debt_ratio': '负债比率',
                 'win_rate_10d': '10日胜率',
-                'win_rate_samples': '样本数'
+                'win_rate_samples': '样本数',
+                'netprofit_yoy_t0': '净利润增速(近期)',
+                'netprofit_yoy_t1': '净利润增速(上期)'
             }
             cached_results = cached_results.rename(columns=rename_map)
             return f"从缓存获取 {latest_trade_date} 筛选结果（参数指纹={cache_key}）", cached_results

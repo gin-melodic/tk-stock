@@ -58,6 +58,14 @@ def init_db():
         cursor.execute("ALTER TABLE filtered_stocks ADD COLUMN win_rate_samples INTEGER")
     except sqlite3.OperationalError:
         pass
+    try:
+        cursor.execute("ALTER TABLE filtered_stocks ADD COLUMN netprofit_yoy_t0 TEXT")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor.execute("ALTER TABLE filtered_stocks ADD COLUMN netprofit_yoy_t1 TEXT")
+    except sqlite3.OperationalError:
+        pass
 
     
     
@@ -211,7 +219,7 @@ def get_filtered_stocks_from_db(trade_date, cache_key=None):
         sql = '''
             SELECT ts_code, code, market_code, chinese_name, industry, close, pe,
                 pb, total_mv, pct_chg_30d, avg_roe, positive_cash_flow, debt_ratio,
-                win_rate_10d, win_rate_samples
+                win_rate_10d, win_rate_samples, netprofit_yoy_t0, netprofit_yoy_t1
             FROM filtered_stocks
             WHERE expire_time >= datetime('now', 'localtime')
             AND trade_date = ?
@@ -228,7 +236,8 @@ def get_filtered_stocks_from_db(trade_date, cache_key=None):
         if rows:
             # 转换为DataFrame
             columns = ['ts_code', '代码', '市场代码', '股票中文名', '所属板块', 'close', 'pe', 'pb', 'total_mv', 
-                      'pct_chg_30d', 'avg_roe', 'positive_cash_flow', 'debt_ratio', 'win_rate_10d', 'win_rate_samples']
+                      'pct_chg_30d', 'avg_roe', 'positive_cash_flow', 'debt_ratio', 'win_rate_10d', 'win_rate_samples',
+                      'netprofit_yoy_t0', 'netprofit_yoy_t1']
             df = pd.DataFrame(rows, columns=columns)
             return df
         else:
@@ -272,17 +281,22 @@ def save_filtered_stocks_to_db(df, trade_date, cache_key=None):
             debt_ratio = row.get('debt_ratio') or row.get('负债比率')
             win_rate_10d = row.get('win_rate_10d') or row.get('10日胜率')
             win_rate_samples = row.get('win_rate_samples') or row.get('样本数')
+            netprofit_yoy_t0 = row.get('netprofit_yoy_t0') or row.get('净利润增速(近期)')
+            netprofit_yoy_t1 = row.get('netprofit_yoy_t1') or row.get('净利润增速(上期)')
             
             cursor.execute('''
                 INSERT OR REPLACE INTO filtered_stocks 
                 (ts_code, trade_date, code, market_code, chinese_name, industry, close, pe, pb, total_mv, 
-                 pct_chg_30d, avg_roe, positive_cash_flow, debt_ratio, win_rate_10d, win_rate_samples, expire_time, cache_key)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 pct_chg_30d, avg_roe, positive_cash_flow, debt_ratio, win_rate_10d, win_rate_samples, netprofit_yoy_t0, netprofit_yoy_t1, expire_time, cache_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 ts_code, trade_date, code, market_code, chinese_name, industry,
                 close, pe, pb, total_mv, pct_chg_30d, 
                 avg_roe, int(positive_cash_flow) if not pd.isna(positive_cash_flow) else None,
-                debt_ratio, win_rate_10d if pd.notna(win_rate_10d) else None, win_rate_samples if pd.notna(win_rate_samples) else None, expire_time.strftime('%Y-%m-%d %H:%M:%S'), cache_key
+                debt_ratio, win_rate_10d if pd.notna(win_rate_10d) else None, win_rate_samples if pd.notna(win_rate_samples) else None, 
+                str(netprofit_yoy_t0) if pd.notna(netprofit_yoy_t0) else None, 
+                str(netprofit_yoy_t1) if pd.notna(netprofit_yoy_t1) else None, 
+                expire_time.strftime('%Y-%m-%d %H:%M:%S'), cache_key
             ))
         
         conn.commit()

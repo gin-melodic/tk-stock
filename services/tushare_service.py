@@ -235,6 +235,7 @@ def get_fina_indicator(ts_code, start_date=None):
         if cached_df is not None:
             return cached_df
             
+        import time; time.sleep(0.35)
         fina_df = pro.fina_indicator(ts_code=ts_code, start_date=start_date)
         
         if not fina_df.empty:
@@ -265,6 +266,7 @@ def get_cashflow(ts_code, start_date=None):
         if cached_df is not None:
             return cached_df
             
+        import time; time.sleep(0.35)
         cashflow_df = pro.cashflow(ts_code=ts_code, start_date=start_date, 
                                     fields='ts_code,ann_date,end_date,n_cashflow_act')
                                     
