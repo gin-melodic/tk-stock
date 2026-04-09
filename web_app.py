@@ -489,8 +489,18 @@ with gr.Blocks(title="📊 股票分析平台") as demo:
             )
             ai_backtest_md = gr.Markdown("")
 
+            gr.Markdown("### 基于偏差自动修正预测")
+            with gr.Row():
+                btn_ai_correct = gr.Button("🎯 AI 动态修正预测 (生成新图表)", variant="secondary")
+                btn_save_corrected = gr.Button("💾 保存修正预测", variant="secondary")
+
+            ai_correct_md = gr.Markdown("")
+            save_corrected_msg = gr.Textbox(label="保存状态", interactive=False, visible=False)
+            corrected_plot = gr.Plot(label="自动修正后的新预测线路图", visible=False)
+
         # State to hold backtest result for AI analysis
         backtest_result_state = gr.State(value=None)
+        corrected_sim_df_state = gr.State(value=None)
 
         def do_refresh_predictions():
             predictions = db_manager.get_kline_predictions()
@@ -560,6 +570,49 @@ with gr.Blocks(title="📊 股票分析平台") as demo:
             for display_text in gen:
                 yield display_text
 
+        def do_ai_correct_prediction(result, progress=gr.Progress()):
+            if result is None:
+                yield "⚠️ 请先执行回测", gr.update(visible=False), None
+                return
+
+            def progress_cb(value, desc):
+                progress(value, desc=desc)
+
+            ts_code = result['ts_code']
+            stock_name = result['stock_name']
+
+            gen = ai_service.extract_corrected_ai_factors(
+                ts_code=ts_code,
+                stock_name=stock_name,
+                calibration_params=result['calibration_params'],
+                deviation_metrics=result['metrics'],
+                daily_comparison=result['daily_comparison'],
+                progress_callback=progress_cb,
+            )
+
+            factors = {}
+            for display_text, f in gen:
+                factors = f
+                yield display_text, gr.update(visible=False), None
+
+            if not factors:
+                yield display_text + "\n\n⚠️ 未能成功提取修正因子，使用历史统计模型绘制。", gr.update(visible=False), None
+
+            fig, _, _, sim_df = kline_service.build_kline_chart(
+                ts_code, pd.DataFrame(), ai_factors=factors
+            )
+
+            if fig:
+                yield display_text + "\n\n✅ 修正图表已生成完毕！你可以点击保存到回测记录。", gr.update(value=fig, visible=True), sim_df
+            else:
+                yield display_text + "\n\n❌ 图表生成失败。", gr.update(visible=False), None
+
+        def do_save_corrected_prediction(sim_df):
+            if sim_df is None:
+                return gr.update(value="⚠️ 没有可保存的修正预测数据，请先生成图表。", visible=True)
+            success, msg = kline_service.save_prediction(sim_df)
+            return gr.update(value=msg, visible=True)
+
         btn_refresh_predictions.click(
             fn=do_refresh_predictions,
             inputs=[],
@@ -579,6 +632,18 @@ with gr.Blocks(title="📊 股票分析平台") as demo:
             fn=do_ai_backtest_analysis,
             inputs=[backtest_result_state],
             outputs=[ai_backtest_md],
+        )
+
+        btn_ai_correct.click(
+            fn=do_ai_correct_prediction,
+            inputs=[backtest_result_state],
+            outputs=[ai_correct_md, corrected_plot, corrected_sim_df_state],
+        )
+
+        btn_save_corrected.click(
+            fn=do_save_corrected_prediction,
+            inputs=[corrected_sim_df_state],
+            outputs=[save_corrected_msg],
         )
 
     # ════════════════════════════════════════════════════════════════════════

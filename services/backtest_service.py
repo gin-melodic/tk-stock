@@ -6,7 +6,7 @@ Computes deviation metrics and provides data for AI optimization analysis.
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Tuple
 
 import numpy as np
@@ -44,21 +44,24 @@ def run_backtest(prediction_id: int) -> Tuple[bool, str, Optional[dict]]:
     ts_code = prediction['ts_code']
     stock_name = prediction.get('stock_name', ts_code)
 
-    # Determine the date range to fetch actual data
     pred_dates = pred_candles['trade_date'].tolist()
-    start_date = min(pred_dates)
+    pred_start = min(pred_dates)
     end_date = max(pred_dates)
+
+    # Fetch actual data including some history context (e.g. 60 calendar days before prediction)
+    start_date_dt = datetime.strptime(pred_start, '%Y%m%d')
+    hist_start_date = (start_date_dt - timedelta(days=60)).strftime('%Y%m%d')
 
     logger.info(
         f"Backtest for {ts_code}: prediction_id={prediction_id}, "
-        f"date range {start_date} ~ {end_date}"
+        f"date range {hist_start_date} ~ {end_date}"
     )
 
     # Fetch actual K-line data from tushare
     try:
         actual_df = tushare_service.pro.daily(
             ts_code=ts_code,
-            start_date=start_date,
+            start_date=hist_start_date,
             end_date=end_date,
         )
     except Exception as e:
@@ -67,7 +70,7 @@ def run_backtest(prediction_id: int) -> Tuple[bool, str, Optional[dict]]:
 
     if actual_df is None or actual_df.empty:
         return False, (
-            f"该时间段 ({start_date} ~ {end_date}) 尚无实际K线数据。\n"
+            f"该时间段 ({hist_start_date} ~ {end_date}) 尚无实际K线数据。\n"
             "可能预测日期还未到达，请等待交易日过后再回测。"
         ), None
 
@@ -78,22 +81,26 @@ def run_backtest(prediction_id: int) -> Tuple[bool, str, Optional[dict]]:
         if col in pred_candles.columns:
             pred_candles[col] = pd.to_numeric(pred_candles[col], errors='coerce')
 
-    # Merge on trade_date
+    # Merge on trade_date (outer join to keep all prediction dates and history)
     merged = pd.merge(
         pred_candles[['trade_date', 'open', 'high', 'low', 'close', 'vol']],
         actual_df[['trade_date', 'open', 'high', 'low', 'close', 'vol']],
         on='trade_date',
-        how='inner',
+        how='outer',
         suffixes=('_pred', '_actual'),
     )
+    
+    merged = merged.sort_values('trade_date').reset_index(drop=True)
 
-    if merged.empty:
+    valid_merged = merged.dropna(subset=['close_pred', 'close_actual'])
+    days_compared = len(valid_merged)
+
+    if days_compared == 0:
         return False, (
             "预测日期与实际交易日无重叠。\n"
             "可能是节假日或预测日期尚未到达。"
         ), None
 
-    days_compared = len(merged)
     logger.info(f"Backtest: {days_compared} days compared for {ts_code}")
 
     # ── Compute deviation metrics ──
@@ -103,6 +110,9 @@ def run_backtest(prediction_id: int) -> Tuple[bool, str, Optional[dict]]:
     for _, row in merged.iterrows():
         pred_close = row['close_pred']
         actual_close = row['close_actual']
+
+        if pd.isna(pred_close) or pd.isna(actual_close):
+            continue
 
         if actual_close > 0:
             deviation_pct = (pred_close - actual_close) / actual_close * 100
@@ -133,8 +143,8 @@ def run_backtest(prediction_id: int) -> Tuple[bool, str, Optional[dict]]:
     # Aggregate metrics
     direction_accuracy = direction_matches / days_compared if days_compared > 0 else 0.0
 
-    pred_closes = merged['close_pred'].values
-    actual_closes = merged['close_actual'].values
+    pred_closes = valid_merged['close_pred'].values
+    actual_closes = valid_merged['close_actual'].values
 
     price_deviations = np.abs(pred_closes - actual_closes) / actual_closes
     avg_price_deviation = float(np.mean(price_deviations))

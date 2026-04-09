@@ -686,3 +686,92 @@ def analyze_backtest_deviations(
         _progress(1.0, "✅ AI 回测分析完成")
     except RuntimeError as e:
         yield f"❌ AI 分析失败: {str(e)}"
+
+
+def extract_corrected_ai_factors(
+    ts_code: str,
+    stock_name: str,
+    calibration_params: dict,
+    deviation_metrics: dict,
+    daily_comparison: list[dict],
+    progress_callback=None,
+) -> Generator[Tuple[str, dict], None, None]:
+    """
+    Call AI to extract corrected (adjusted) drift and volatility based on backtest deviation.
+    Used for creating a newly superimposed corrected K-line.
+    Yields: (display_text, factors_dict)
+    """
+    import re
+
+    def _progress(value, desc):
+        if progress_callback:
+            progress_callback(value, desc)
+
+    logger.info(f"========== AI trend factor correction: {ts_code} ==========")
+
+    prompt = (
+        f"You are a quantitative stock analyst. We previously simulated {stock_name} ({ts_code})\n"
+        "using historical parameters, but backtesting showed deviations from the actual market.\n"
+        "Please provide the newly 'corrected' parameters to run a fresh simulation.\n\n"
+        "## Old Calibration Parameters (for reference):\n"
+    )
+
+    for key, val in calibration_params.items():
+        if isinstance(val, (int, float)):
+            prompt += f"- {key}: {val:.5f}\n"
+        else:
+            prompt += f"- {key}: {val}\n"
+
+    prompt += "\n## Deviation Metrics & Errors (Target to fix):\n"
+    for key, val in deviation_metrics.items():
+        if isinstance(val, float):
+            prompt += f"- {key}: {val:.4f}\n"
+        else:
+            prompt += f"- {key}: {val}\n"
+
+    prompt += (
+        "\nProvide a brief reasoning in Chinese, analyzing the required correction.\n"
+        "Conclude exclusively with a JSON block to set the 'drift' and 'volatility' for the next simulation.\n"
+        '```json\n{\n  "drift": 0.005,\n  "volatility": 0.025\n}\n```\n'
+    )
+
+    _progress(0.1, "正在组装偏差数据，准备唤起 AI 模型...")
+    yield "⏳ 正在唤起大模型分析偏差并提取修正因子...", {}
+
+    try:
+        full_response = ""
+        for chunk in stream_chat_completion(
+            [{"role": "user", "content": prompt}],
+            temperature=0.2,
+            timeout=120,
+        ):
+            full_response += chunk
+            display_text = _format_thinking_blocks(full_response)
+            _progress(0.6, "模型正在输出修正理由与因子...")
+            yield display_text, {}
+
+        # Extract JSON from response
+        _progress(0.9, "提取核心 JSON 参数...")
+        json_match = re.search(r'```json\s*(\{.*?\})\s*```', full_response, re.DOTALL)
+        if json_match:
+            try:
+                factors = json.loads(json_match.group(1))
+                _progress(1.0, "✅ 修正因子提取成功")
+                logger.info(f"[{ts_code}] AI parameter correction success: {factors}")
+                yield (
+                    full_response
+                    + f"\n\n✅ 修正参数提取成功: Drift={factors.get('drift')}, "
+                    f"Volatility={factors.get('volatility')}"
+                ), factors
+                return
+            except Exception as e:
+                logger.warning(f"[{ts_code}] AI JSON parse error: {e}")
+
+        logger.warning(f"[{ts_code}] Could not extract JSON from model correction response")
+        yield (
+            full_response
+            + "\n\n⚠️ 无法解析标准格式的 JSON 参数，保留原有的模拟参数。"
+        ), {}
+
+    except RuntimeError as e:
+        yield f"❌ {str(e)}", {}
